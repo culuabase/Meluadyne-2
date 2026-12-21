@@ -49,11 +49,10 @@ juce_add_plugin(MeLuadyne
     FORMATS VST3
     VST3_CATEGORIES Fx PitchShift Vocal
     PRODUCT_NAME "MeLuadyne"
+    BUNDLE_ID "com.localaudio.meluadyne"
     IS_ARA_EFFECT TRUE
-    ARA_FACTORY_ID "com.localaudio.meluadyne.arafactory.1.0.0"
-    ARA_DOCUMENT_ARCHIVE_ID "com.localaudio.meluadyne.archive.1"
-    ARA_ANALYSIS_TYPES Notes TempoEntries BarSignatures KeySignatures
-    ARA_TRANSFORMATION_FLAGS Timestretch TimestretchReflectingTempo
+    ARA_ANALYSIS_TYPES kARAContentTypeNotes kARAContentTypeTempoEntries kARAContentTypeBarSignatures kARAContentTypeKeySignatures
+    ARA_TRANSFORMATION_FLAGS kARAPlaybackTransformationTimestretch kARAPlaybackTransformationTimestretchReflectingTempo
 )
 
 juce_generate_juce_header(MeLuadyne)

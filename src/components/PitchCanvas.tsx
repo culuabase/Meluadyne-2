@@ -810,53 +810,55 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
-    // 5. Draw Glowing Golden-Yellow Pitch Transition Arcs between adjacent notes!
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const a = sorted[i];
-      const b = sorted[i + 1];
-      if (b.start - a.end > 0.28) continue;
+    // 5. Draw Glowing Golden-Yellow Pitch Transition Arcs between adjacent notes (Pitch tool only!)
+    if (tool === 'pitch') {
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i];
+        const b = sorted[i + 1];
+        if (b.start - a.end > 0.28) continue;
 
-      const { ax, ay, bx, by, c1x, c2x } = getTransitionArcGeometry(a, b);
-      const isTransHovered = hoveredTransitionId === b.id;
+        const { ax, ay, bx, by, c1x, c2x } = getTransitionArcGeometry(a, b);
+        const isTransHovered = hoveredTransitionId === b.id;
 
-      // Soft warm outer orange glow (brighter when hovered with Pitch/Main tool!)
-      ctx.save();
-      ctx.strokeStyle = isBypassed
-        ? 'rgba(120, 165, 220, 0.4)'
-        : isTransHovered
-          ? 'rgba(255, 200, 50, 0.92)'
-          : 'rgba(255, 165, 36, 0.55)';
-      ctx.lineWidth = isTransHovered ? 8.5 : 5.5;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.bezierCurveTo(c1x, ay, c2x, by, bx, by);
-      ctx.stroke();
-
-      // Crisp glowing yellow inner filament
-      ctx.strokeStyle = isBypassed ? '#8ec0f0' : isTransHovered ? '#fff9c4' : '#ffea4a';
-      ctx.lineWidth = isTransHovered ? 2.6 : 2.0;
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.bezierCurveTo(c1x, ay, c2x, by, bx, by);
-      ctx.stroke();
-
-      // Subtle glowing anchor dots inside blob edges (highlighted on hover like Melodyne!)
-      ctx.fillStyle = isBypassed
-        ? 'rgba(142,192,240,0.55)'
-        : isTransHovered
-          ? '#fff3a1'
-          : 'rgba(255, 210, 75, 0.48)';
-      ctx.beginPath();
-      ctx.arc(ax, ay, isTransHovered ? 5.2 : 4.2, 0, Math.PI * 2);
-      ctx.arc(bx, by, isTransHovered ? 5.2 : 4.2, 0, Math.PI * 2);
-      ctx.fill();
-      if (isTransHovered) {
-        ctx.strokeStyle = '#6b3a00';
-        ctx.lineWidth = 1.1;
+        // Soft warm outer orange glow (brighter when hovered with Pitch tool!)
+        ctx.save();
+        ctx.strokeStyle = isBypassed
+          ? 'rgba(120, 165, 220, 0.4)'
+          : isTransHovered
+            ? 'rgba(255, 200, 50, 0.92)'
+            : 'rgba(255, 165, 36, 0.55)';
+        ctx.lineWidth = isTransHovered ? 8.5 : 5.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.bezierCurveTo(c1x, ay, c2x, by, bx, by);
         ctx.stroke();
+
+        // Crisp glowing yellow inner filament
+        ctx.strokeStyle = isBypassed ? '#8ec0f0' : isTransHovered ? '#fff9c4' : '#ffea4a';
+        ctx.lineWidth = isTransHovered ? 2.6 : 2.0;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.bezierCurveTo(c1x, ay, c2x, by, bx, by);
+        ctx.stroke();
+
+        // Subtle glowing anchor dots inside blob edges (highlighted on hover like Melodyne!)
+        ctx.fillStyle = isBypassed
+          ? 'rgba(142,192,240,0.55)'
+          : isTransHovered
+            ? '#fff3a1'
+            : 'rgba(255, 210, 75, 0.48)';
+        ctx.beginPath();
+        ctx.arc(ax, ay, isTransHovered ? 5.2 : 4.2, 0, Math.PI * 2);
+        ctx.arc(bx, by, isTransHovered ? 5.2 : 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        if (isTransHovered) {
+          ctx.strokeStyle = '#6b3a00';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     // 6. Draw Iconic Melodyne Dark-Crimson Pitch Curve WITH crisp White Halo!
@@ -1462,7 +1464,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     // Melodyne Pitch Transition Tool: drag yellow transition line between two notes to soften/tighten glide!
-    if (tool === 'pitch' || tool === 'main') {
+    if (tool === 'pitch') {
       const transHit = hitTestTransitionArc(x, y);
       if (transHit) {
         onSelectNotes(new Set([transHit.leftNote.id, transHit.rightNote.id]));
@@ -1598,7 +1600,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       } else {
         setHoveredNode(null);
       }
-      if (tool === 'pitch' || tool === 'main') {
+      if (tool === 'pitch') {
         const transHit = hitTestTransitionArc(x, y);
         setHoveredTransitionId(transHit ? transHit.rightNote.id : null);
       } else {
@@ -1864,7 +1866,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const y = e.clientY - rect.top;
 
     // Double-click a yellow transition arc to reset glide smoothness to natural (50%)
-    if (tool === 'pitch' || tool === 'main') {
+    if (tool === 'pitch') {
       const transHit = hitTestTransitionArc(x, y);
       if (transHit) {
         const updated = notes.map((n) =>
@@ -1920,7 +1922,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const showTransitionCursor =
     pointerPos !== null &&
-    (tool === 'pitch' || tool === 'main') &&
+    tool === 'pitch' &&
     (hoveredTransitionId !== null || (dragRef.current && dragRef.current.kind === 'transition-smooth'));
 
   const showPitchBlobCursor =

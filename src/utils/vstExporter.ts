@@ -64,8 +64,6 @@ export function generateJuceVstProjectFiles(config: VstExportConfig): GeneratedV
   const mfgCode = sanitizeFourCC(config.manufacturerCode, 'TnBl');
   const plugCode = sanitizeFourCC(config.pluginCode, 'TbA1');
   const isAra = config.enableAra2;
-  const factoryId = `com.${config.manufacturer.toLowerCase().replace(/[^a-z0-9]/g, '') || 'localaudio'}.${targetName.toLowerCase()}.arafactory.${config.version || '1.0.0'}`;
-  const archiveId = `com.${config.manufacturer.toLowerCase().replace(/[^a-z0-9]/g, '') || 'localaudio'}.${targetName.toLowerCase()}.archive.1`;
 
   const cmake = `cmake_minimum_required(VERSION 3.22)
 project(${targetName} VERSION ${config.version || '1.0.0'})
@@ -121,14 +119,13 @@ juce_add_plugin(${targetName}
     PLUGIN_CODE ${plugCode}
     FORMATS VST3
     VST3_CATEGORIES Fx PitchShift Vocal
-    PRODUCT_NAME "${targetName}"${
+    PRODUCT_NAME "${targetName}"
+    BUNDLE_ID "com.${config.manufacturer.toLowerCase().replace(/[^a-z0-9]/g, '') || 'localaudio'}.${targetName.toLowerCase()}"${
       isAra
         ? `
     IS_ARA_EFFECT TRUE
-    ARA_FACTORY_ID "${factoryId}"
-    ARA_DOCUMENT_ARCHIVE_ID "${archiveId}"
-    ARA_ANALYSIS_TYPES Notes TempoEntries BarSignatures KeySignatures
-    ARA_TRANSFORMATION_FLAGS Timestretch TimestretchReflectingTempo`
+    ARA_ANALYSIS_TYPES kARAContentTypeNotes kARAContentTypeTempoEntries kARAContentTypeBarSignatures kARAContentTypeKeySignatures
+    ARA_TRANSFORMATION_FLAGS kARAPlaybackTransformationTimestretch kARAPlaybackTransformationTimestretchReflectingTempo`
         : ''
     }
 )
