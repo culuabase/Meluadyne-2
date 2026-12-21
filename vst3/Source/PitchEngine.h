@@ -3,6 +3,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 
 namespace toneblob {
 
@@ -16,15 +17,35 @@ enum class ScaleType : int {
     Dorian
 };
 
+struct CurveNode {
+    float t = 0.0f;       // Normalized time inside note [0..1]
+    float offset = 0.0f;  // Semitone offset relative to targetMidi
+};
+
 struct NoteBlob {
     int64_t startSample = 0;
     int64_t endSample = 0;
+    int64_t origStartSample = 0;
+    int64_t origEndSample = 0;
     float origMidi = 60.0f;
     float targetMidi = 60.0f;
     float driftPct = 100.0f;
     float modulationPct = 100.0f;
     float formantShift = 0.0f;
     float gainDb = 0.0f;
+    float transitionSmoothPct = 50.0f;
+    bool isSibilant = false;
+
+    // Synthesized tail vibrato
+    bool vibEnabled = false;
+    float vibDepthCents = 0.0f;
+    float vibOnsetPct = 40.0f;
+    float vibRateHz = 5.5f;
+    float vibNaturalPct = 70.0f;
+
+    // Vovious-style custom pitch curve nodes
+    std::vector<CurveNode> customCurve;
+
     std::vector<float> contour;   // Normalized pitch delta (semitones) from origMidi across note
     std::vector<float> envPeaks;  // Normalized amplitude envelope [0..1] for organic blob shape
 };
@@ -45,16 +66,27 @@ public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
     void process(float* buffer, int numSamples, const PitchParams& params,
-                 bool useOverrideShift = false, float overrideShiftSemitones = 0.0f);
+                 bool useOverrideShift = false, float overrideShiftSemitones = 0.0f,
+                 float overrideFormant = 0.0f, float overrideGainDb = 0.0f);
 
-    // Offline full-clip analysis used by ARA2 AudioSource (Melodyne-style Audio Random Access!)
     static std::vector<NoteBlob> analyzeOfflineClip(const float* samples, int64_t numSamples, double sampleRate);
+
+    // Evaluates edited pitch (absolute MIDI) & shift (semitones) at normalized note time t [0..1]
+    static float evaluateTailVibrato(const NoteBlob& b, float tNorm, double sampleRate) noexcept;
+    static float evaluateCustomCurve(const std::vector<CurveNode>& curve, float tNorm, bool& hit) noexcept;
+    static float evaluateDisplayedMidi(const NoteBlob& b, float tNorm, double sampleRate,
+                                       const NoteBlob* prevNote = nullptr,
+                                       const NoteBlob* nextNote = nullptr) noexcept;
+    static float evaluateNoteShiftSemitones(const NoteBlob& b, float tNorm, double sampleRate,
+                                            const NoteBlob* prevNote = nullptr,
+                                            const NoteBlob* nextNote = nullptr) noexcept;
 
     float getDetectedMidi() const noexcept { return lastDetectedMidi; }
     float getTargetMidi() const noexcept { return lastTargetMidi; }
     const std::vector<float>& getHistoryCurve() const noexcept { return midiHistory; }
 
     static float snapToScale(float midi, int keyRoot, ScaleType scale);
+    static bool isMidiInScale(int midi, int keyRoot, ScaleType scale) noexcept;
     static float freqToMidi(float hz) noexcept;
     static float midiToFreq(float midi) noexcept;
 

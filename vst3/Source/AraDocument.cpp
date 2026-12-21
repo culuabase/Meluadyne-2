@@ -79,20 +79,35 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
         if (reader.read(&tempRegionBuffer, 0, count, srcSamplePos, true, buffer.getNumChannels() > 1)) {
             bool hasNoteOverride = false;
             float noteShift = 0.0f;
+            float noteFormant = 0.0f;
+            float noteGain = 0.0f;
             if (auto* tbSrc = dynamic_cast<ToneBlobARAAudioSource*>(source)) {
                 tbSrc->lastPlayheadSample.store(srcSamplePos, std::memory_order_relaxed);
-                for (const auto& blob : tbSrc->detectedNotes) {
+                const auto& notes = tbSrc->detectedNotes;
+                for (size_t ni = 0; ni < notes.size(); ++ni) {
+                    const auto& blob = notes[ni];
                     if (srcSamplePos >= blob.startSample && srcSamplePos <= blob.endSample) {
-                        const float diff = blob.targetMidi - blob.origMidi;
-                        if (std::abs(diff) > 0.01f) {
+                        const float span = static_cast<float>(std::max<int64_t>(1, blob.endSample - blob.startSample));
+                        const float tNorm = std::clamp(static_cast<float>(srcSamplePos - blob.startSample) / span, 0.0f, 1.0f);
+                        const auto* prev = ni > 0 ? &notes[ni - 1] : nullptr;
+                        const auto* next = ni + 1 < notes.size() ? &notes[ni + 1] : nullptr;
+                        const float shift = toneblob::OfflinePitchEngine::evaluateNoteShiftSemitones(blob, tNorm, currentSampleRate, prev, next);
+                        const bool edited = std::abs(shift) > 0.01f
+                            || std::abs(blob.formantShift) > 0.05f
+                            || std::abs(blob.gainDb) > 0.05f
+                            || blob.vibEnabled
+                            || !blob.customCurve.empty();
+                        if (edited) {
                             hasNoteOverride = true;
-                            noteShift = diff;
+                            noteShift = shift;
+                            noteFormant = blob.formantShift;
+                            noteGain = blob.gainDb;
                         }
                         break;
                     }
                 }
             }
-            pitchEngine.process(tempRegionBuffer.getWritePointer(0), count, currentParams, hasNoteOverride, noteShift);
+            pitchEngine.process(tempRegionBuffer.getWritePointer(0), count, currentParams, hasNoteOverride, noteShift, noteFormant, noteGain);
             for (int ch = 0; ch < buffer.getNumChannels(); ++ch) {
                 buffer.addFrom(ch, dstOffset, tempRegionBuffer, 0, 0, count);
             }

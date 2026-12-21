@@ -34,16 +34,21 @@ float OfflinePitchEngine::midiToFreq(float midi) noexcept {
     return 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
 }
 
+bool OfflinePitchEngine::isMidiInScale(int midi, int keyRoot, ScaleType scale) noexcept {
+    if (scale == ScaleType::Chromatic) return true;
+    const int pc = (((midi - keyRoot) % 12) + 12) % 12;
+    const auto& iv = getIntervals(scale);
+    return std::find(iv.begin(), iv.end(), pc) != iv.end();
+}
+
 float OfflinePitchEngine::snapToScale(float midi, int keyRoot, ScaleType scale) {
     const int base = static_cast<int>(std::round(midi));
     if (scale == ScaleType::Chromatic) return static_cast<float>(base);
-    const auto& iv = getIntervals(scale);
     int best = base;
     float bestDist = 999.0f;
     for (int d = -6; d <= 6; ++d) {
         const int cand = base + d;
-        const int pc = (((cand - keyRoot) % 12) + 12) % 12;
-        if (std::find(iv.begin(), iv.end(), pc) != iv.end()) {
+        if (isMidiInScale(cand, keyRoot, scale)) {
             const float dist = std::abs(static_cast<float>(cand) - midi);
             if (dist < bestDist) {
                 bestDist = dist;
@@ -54,6 +59,106 @@ float OfflinePitchEngine::snapToScale(float midi, int keyRoot, ScaleType scale) 
     return static_cast<float>(best);
 }
 
+float OfflinePitchEngine::evaluateTailVibrato(const NoteBlob& b, float tNorm, double sampleRate) noexcept {
+    if (!b.vibEnabled || b.vibDepthCents <= 0.1f) return 0.0f;
+    const float onset = std::clamp(b.vibOnsetPct / 100.0f, 0.0f, 0.92f);
+    if (tNorm <= onset) return 0.0f;
+    const float span = std::max(0.05f, 1.0f - onset);
+    const float localT = std::clamp((tNorm - onset) / span, 0.0f, 1.0f);
+    const float durSec = std::max(0.12f, static_cast<float>(b.endSample - b.startSample) / static_cast<float>(std::max(8000.0, sampleRate)));
+    const float elapsedSec = localT * span * durSec;
+    const float nat = std::clamp(b.vibNaturalPct / 100.0f, 0.0f, 1.0f);
+    const float fadeFrac = 0.42f;
+    const float rawIn = std::clamp(localT / fadeFrac, 0.0f, 1.0f);
+    const float fadeEnv = 0.5f - 0.5f * std::cos(rawIn * kPi);
+    const float rateMod = 1.0f + nat * 0.08f * (localT - 0.3f);
+    const float phase = 2.0f * kPi * b.vibRateHz * elapsedSec * rateMod;
+    return (b.vibDepthCents / 100.0f) * fadeEnv * std::sin(phase);
+}
+
+float OfflinePitchEngine::evaluateCustomCurve(const std::vector<CurveNode>& curve, float tNorm, bool& hit) noexcept {
+    hit = false;
+    if (curve.size() < 2) return 0.0f;
+    if (tNorm < curve.front().t || tNorm > curve.back().t) return 0.0f;
+    hit = true;
+    for (size_t i = 0; i + 1 < curve.size(); ++i) {
+        const auto& a = curve[i];
+        const auto& b = curve[i + 1];
+        if (tNorm >= a.t && tNorm <= b.t) {
+            const float u = (tNorm - a.t) / std::max(1e-5f, b.t - a.t);
+            const float s = 0.5f - 0.5f * std::cos(u * kPi);
+            return a.offset + (b.offset - a.offset) * s;
+        }
+    }
+    return curve.back().offset;
+}
+
+float OfflinePitchEngine::evaluateDisplayedMidi(const NoteBlob& b, float tNorm, double sampleRate,
+                                                  const NoteBlob* prevNote, const NoteBlob* nextNote) noexcept {
+    const float ct = std::clamp(tNorm, 0.0f, 1.0f);
+    float glide = 0.0f;
+    const double sr = std::max(8000.0, sampleRate);
+    if (prevNote != nullptr && static_cast<double>(b.startSample - prevNote->endSample) / sr <= 0.28) {
+        const float sm = std::clamp(b.transitionSmoothPct, 0.0f, 100.0f);
+        if (sm > 1.0f) {
+            const float span = 0.04f + (sm / 100.0f) * 0.34f;
+            if (ct < span) {
+                const float ease = 0.5f * (1.0f + std::cos((ct / span) * kPi));
+                glide += ((prevNote->targetMidi + b.targetMidi) * 0.5f - b.targetMidi) * ease;
+            }
+        }
+    }
+    if (nextNote != nullptr && static_cast<double>(nextNote->startSample - b.endSample) / sr <= 0.28) {
+        const float sm = std::clamp(nextNote->transitionSmoothPct, 0.0f, 100.0f);
+        if (sm > 1.0f) {
+            const float span = 0.04f + (sm / 100.0f) * 0.34f;
+            if (ct > 1.0f - span) {
+                const float ease = 0.5f * (1.0f + std::cos(((1.0f - ct) / span) * kPi));
+                glide += ((b.targetMidi + nextNote->targetMidi) * 0.5f - b.targetMidi) * ease;
+            }
+        }
+    }
+
+    bool curveHit = false;
+    const float customOff = evaluateCustomCurve(b.customCurve, ct, curveHit);
+    if (curveHit) return b.targetMidi + customOff + glide;
+
+    float origDelta = 0.0f;
+    float slowDrift = 0.0f;
+    if (b.contour.size() >= 2) {
+        const float pos = ct * static_cast<float>(b.contour.size() - 1);
+        const size_t i0 = static_cast<size_t>(pos);
+        const size_t i1 = std::min(b.contour.size() - 1, i0 + 1);
+        const float frac = pos - static_cast<float>(i0);
+        origDelta = b.contour[i0] * (1.0f - frac) + b.contour[i1] * frac;
+        const int hw = std::max(2, static_cast<int>(b.contour.size() * 0.22f));
+        const int lo = std::max(0, static_cast<int>(i0) - hw);
+        const int hi = std::min(static_cast<int>(b.contour.size()) - 1, static_cast<int>(i0) + hw);
+        float sum = 0.0f;
+        for (int k = lo; k <= hi; ++k) sum += b.contour[static_cast<size_t>(k)];
+        slowDrift = sum / static_cast<float>(hi - lo + 1);
+    }
+    const float fastMod = origDelta - slowDrift;
+    const float tailVib = evaluateTailVibrato(b, ct, sr);
+    return b.targetMidi + slowDrift * (b.driftPct / 100.0f) + fastMod * (b.modulationPct / 100.0f) + tailVib + glide;
+}
+
+float OfflinePitchEngine::evaluateNoteShiftSemitones(const NoteBlob& b, float tNorm, double sampleRate,
+                                                     const NoteBlob* prevNote, const NoteBlob* nextNote) noexcept {
+    if (b.isSibilant) return 0.0f;
+    const float ct = std::clamp(tNorm, 0.0f, 1.0f);
+    float origDelta = 0.0f;
+    if (b.contour.size() >= 2) {
+        const float pos = ct * static_cast<float>(b.contour.size() - 1);
+        const size_t i0 = static_cast<size_t>(pos);
+        const size_t i1 = std::min(b.contour.size() - 1, i0 + 1);
+        const float frac = pos - static_cast<float>(i0);
+        origDelta = b.contour[i0] * (1.0f - frac) + b.contour[i1] * frac;
+    }
+    const float desiredMidi = evaluateDisplayedMidi(b, ct, sampleRate, prevNote, nextNote);
+    return desiredMidi - (b.origMidi + origDelta);
+}
+
 float OfflinePitchEngine::detectYinLinear(const float* data, int windowSize, double sampleRate) {
     const int minLag = std::max(2, static_cast<int>(sampleRate / 1000.0));
     const int maxLag = std::min(windowSize / 2 - 1, static_cast<int>(sampleRate / 75.0));
@@ -61,7 +166,7 @@ float OfflinePitchEngine::detectYinLinear(const float* data, int windowSize, dou
 
     float sumSq = 0.0f;
     for (int i = 0; i < windowSize; i += 2) sumSq += data[i] * data[i];
-    if (std::sqrt(sumSq / (windowSize * 0.5f)) < 0.012f) return 0.0f;
+    if (std::sqrt(sumSq / (static_cast<float>(windowSize) * 0.5f)) < 0.012f) return 0.0f;
 
     std::vector<float> cmndf(static_cast<size_t>(maxLag + 1), 1.0f);
     float runningSum = 0.0f;
@@ -72,7 +177,7 @@ float OfflinePitchEngine::detectYinLinear(const float* data, int windowSize, dou
             sum += d * d;
         }
         runningSum += sum;
-        cmndf[static_cast<size_t>(tau)] = runningSum > 1e-12f ? (sum * tau) / runningSum : 1.0f;
+        cmndf[static_cast<size_t>(tau)] = runningSum > 1e-12f ? (sum * static_cast<float>(tau)) / runningSum : 1.0f;
     }
 
     int tauEst = -1;
@@ -107,6 +212,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         int64_t pos = 0;
         float midi = 0.0f;
         float rms = 0.0f;
+        float zcr = 0.0f;
     };
 
     auto calcMedian = [](std::vector<float>& vals) -> float {
@@ -127,13 +233,17 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
 
     for (int64_t pos = 0; pos + win < numSamples; pos += hop) {
         float sumSq = 0.0f;
+        int zc = 0;
+        float prev = samples[pos];
         for (int i = 0; i < win; i += 2) {
             const float s = samples[pos + i];
             sumSq += s * s;
+            if ((s >= 0.0f && prev < 0.0f) || (s < 0.0f && prev >= 0.0f)) zc++;
+            prev = s;
         }
         const float rms = std::sqrt(sumSq / (static_cast<float>(win) * 0.5f));
         if (rms > maxRms) maxRms = rms;
-        frames.push_back({ pos, 0.0f, rms });
+        frames.push_back({ pos, 0.0f, rms, static_cast<float>(zc) / (static_cast<float>(win) * 0.5f) });
     }
 
     const float rmsThreshold = std::max(0.012f, maxRms * 0.11f);
@@ -142,13 +252,11 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         const float hz = detectYinLinear(samples + f.pos, win, sampleRate);
         if (hz >= 75.0f && hz <= 1050.0f) {
             const float m = freqToMidi(hz);
-            if (m >= 36.0f && m <= 88.0f) {
-                f.midi = m;
-            }
+            if (m >= 36.0f && m <= 88.0f) f.midi = m;
         }
     }
 
-    // 5-frame median filter removes isolated octave-jump spikes
+    // 5-frame median filter removes octave glitches
     std::vector<float> smoothMidi(frames.size(), 0.0f);
     for (size_t i = 0; i < frames.size(); ++i) smoothMidi[i] = frames[i].midi;
     for (size_t i = 2; i + 2 < frames.size(); ++i) {
@@ -160,31 +268,35 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         }
         if (nb.size() >= 3) {
             const float med = calcMedian(nb);
-            if (std::abs(frames[i].midi - med) > 4.0f) {
-                smoothMidi[i] = med;
-            }
+            if (std::abs(frames[i].midi - med) > 4.0f) smoothMidi[i] = med;
         }
     }
     for (size_t i = 0; i < frames.size(); ++i) frames[i].midi = smoothMidi[i];
 
-    // Segment contiguous voiced frames using stable tail median (prevents chopping vibrato!)
     std::vector<Frame> current;
     int gapCount = 0;
 
     auto commit = [&]() {
-        if (current.size() >= 11) {
+        if (current.size() >= 10) {
             const size_t tStart = std::min(current.size() - 1, static_cast<size_t>(current.size() * 0.14f));
             const size_t tEnd = std::max(tStart + 1, static_cast<size_t>(current.size() * 0.88f));
             std::vector<float> stableMidis;
             float maxSegRms = 0.001f;
+            float zcrSum = 0.0f;
             for (size_t i = tStart; i < tEnd; ++i) stableMidis.push_back(current[i].midi);
-            for (const auto& f : current) maxSegRms = std::max(maxSegRms, f.rms);
+            for (const auto& f : current) {
+                maxSegRms = std::max(maxSegRms, f.rms);
+                zcrSum += f.zcr;
+            }
 
             NoteBlob b;
             b.startSample = std::max<int64_t>(0, current.front().pos);
             b.endSample = std::min<int64_t>(numSamples, current.back().pos + win / 2);
+            b.origStartSample = b.startSample;
+            b.origEndSample = b.endSample;
             b.origMidi = calcMedian(stableMidis);
             b.targetMidi = b.origMidi;
+            b.isSibilant = (zcrSum / static_cast<float>(current.size())) > 0.18f;
 
             const size_t numPts = std::clamp<size_t>(current.size(), 10, 48);
             std::vector<float> rawContour(numPts, 0.0f);
@@ -192,10 +304,8 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
             for (size_t i = 0; i < numPts; ++i) {
                 const size_t idx = (i * (current.size() - 1)) / std::max<size_t>(1, numPts - 1);
                 rawContour[i] = std::clamp(current[idx].midi - b.origMidi, -1.6f, 1.6f);
-                const float env = std::clamp(current[idx].rms / maxSegRms, 0.18f, 1.0f);
-                b.envPeaks.push_back(env);
+                b.envPeaks.push_back(std::clamp(current[idx].rms / maxSegRms, 0.18f, 1.0f));
             }
-            // Smooth contour with 3-tap filter to remove jitter/vertical spikes
             b.contour.resize(numPts, 0.0f);
             for (size_t i = 0; i < numPts; ++i) {
                 const float p0 = rawContour[i > 0 ? i - 1 : i];
@@ -218,11 +328,9 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 const size_t tailCount = std::min<size_t>(9, current.size());
                 std::vector<float> tail;
                 tail.reserve(tailCount);
-                for (size_t k = current.size() - tailCount; k < current.size(); ++k) {
-                    tail.push_back(current[k].midi);
-                }
+                for (size_t k = current.size() - tailCount; k < current.size(); ++k) tail.push_back(current[k].midi);
                 const float recentMed = calcMedian(tail);
-                if (std::abs(f.midi - recentMed) > 1.35f && current.size() >= 11) {
+                if (std::abs(f.midi - recentMed) > 1.30f && current.size() >= 10) {
                     commit();
                     current.push_back(f);
                 } else {
@@ -249,7 +357,7 @@ void OfflinePitchEngine::prepare(double sampleRate, int /*maxBlockSize*/) {
     normRing.assign(static_cast<size_t>(ringSize), 0.0f);
     grainWindow.resize(static_cast<size_t>(grainSize));
     for (int i = 0; i < grainSize; ++i) {
-        grainWindow[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(2.0f * kPi * i / (grainSize - 1)));
+        grainWindow[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(2.0f * kPi * static_cast<float>(i) / static_cast<float>(grainSize - 1)));
     }
     midiHistory.assign(160, 0.0f);
     reset();
@@ -292,7 +400,7 @@ float OfflinePitchEngine::sampleRingCubic(const float* ring, float index) const 
 
 int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift) const noexcept {
     const int ovLen = std::min(96, hopSize);
-    const float halfG = grainSize * 0.5f;
+    const float halfG = static_cast<float>(grainSize) * 0.5f;
     int bestOff = 0;
     float bestCorr = -1.0e9f;
 
@@ -334,7 +442,7 @@ float OfflinePitchEngine::detectYin(const float* ring, int wIdx, int windowSize)
         const float s = ring[(start + i) % ringSize];
         sumSq += s * s;
     }
-    if (std::sqrt(sumSq / (windowSize * 0.5f)) < 0.01f) return 0.0f;
+    if (std::sqrt(sumSq / (static_cast<float>(windowSize) * 0.5f)) < 0.01f) return 0.0f;
 
     for (int tau = 1; tau <= maxLag; ++tau) {
         float sum = 0.0f;
@@ -345,7 +453,7 @@ float OfflinePitchEngine::detectYin(const float* ring, int wIdx, int windowSize)
             sum += d * d;
         }
         runningSum += sum;
-        cmndf[static_cast<size_t>(tau)] = runningSum > 1e-12f ? (sum * tau) / runningSum : 1.0f;
+        cmndf[static_cast<size_t>(tau)] = runningSum > 1e-12f ? (sum * static_cast<float>(tau)) / runningSum : 1.0f;
     }
 
     int tauEst = -1;
@@ -394,9 +502,11 @@ float OfflinePitchEngine::processFormantSample(float x) {
 }
 
 void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParams& params,
-                                 bool useOverrideShift, float overrideShiftSemitones) {
+                                 bool useOverrideShift, float overrideShiftSemitones,
+                                 float overrideFormant, float overrideGainDb) {
     float lastFormant = 999.0f;
     const float smoothAlpha = std::exp(-static_cast<float>(hopSize) / static_cast<float>(std::max(1.0, sr * params.retuneMs * 0.001)));
+    const float gainLin = std::pow(10.0f, std::clamp(overrideGainDb, -18.0f, 12.0f) / 20.0f);
 
     for (int i = 0; i < numSamples; ++i) {
         const float dry = buffer[i];
@@ -420,7 +530,6 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
                 } else {
                     smoothedShiftSemitones *= 0.90f;
                 }
-
                 midiHistory[static_cast<size_t>(historyPos)] = lastDetectedMidi;
                 historyPos = (historyPos + 1) % static_cast<int>(midiHistory.size());
             }
@@ -428,15 +537,14 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
             const float clampedShift = std::clamp(smoothedShiftSemitones, -24.0f, 24.0f);
             const float pitchRatio = std::pow(2.0f, clampedShift / 12.0f);
             const int maxAlignShift = std::min(static_cast<int>(sr * 0.008), hopSize);
-            const int causalMargin = static_cast<int>(grainSize * 0.5f * std::max(1.0f, pitchRatio)) + maxAlignShift + 4;
+            const int causalMargin = static_cast<int>(static_cast<float>(grainSize) * 0.5f * std::max(1.0f, pitchRatio)) + maxAlignShift + 4;
             const int nominalCenter = (writePos - std::min(causalMargin, ringSize / 2) + ringSize) % ringSize;
-            // Stamp grain starting at writePos so reading at writePos always has full 4-grain overlap!
             const int outBase = writePos;
             const int alignedOff = findAlignedGrainOffset(nominalCenter, outBase, pitchRatio, maxAlignShift);
             const int srcCenter = (nominalCenter + alignedOff + ringSize) % ringSize;
 
             for (int g = 0; g < grainSize; ++g) {
-                const float srcOff = (static_cast<float>(g) - grainSize * 0.5f) * pitchRatio;
+                const float srcOff = (static_cast<float>(g) - static_cast<float>(grainSize) * 0.5f) * pitchRatio;
                 const float sample = sampleRingCubic(inputRing.data(), static_cast<float>(srcCenter) + srcOff);
                 const float w = grainWindow[static_cast<size_t>(g)];
                 const int dst = (outBase + g) % ringSize;
@@ -451,11 +559,10 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
         outputRing[static_cast<size_t>(readPos)] = 0.0f;
         normRing[static_cast<size_t>(readPos)] = 0.0f;
 
-        // Automatic subtle formant compensation on large downward shifts + user formant shift
         const float autoComp = smoothedShiftSemitones < -4.0f
             ? std::clamp((-smoothedShiftSemitones - 4.0f) * 0.35f, 0.0f, 4.5f)
             : 0.0f;
-        const float totalFormant = params.formantShift + autoComp;
+        const float totalFormant = params.formantShift + overrideFormant + autoComp;
         if (std::abs(totalFormant) > 0.05f) {
             if (std::abs(totalFormant - lastFormant) > 0.05f) {
                 updateFormantFilter(totalFormant);
@@ -464,14 +571,13 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
             wet = processFormantSample(wet);
         }
 
-        // Gentle anti-grit smoothing when shifting far (>= 6 semitones)
         if (std::abs(smoothedShiftSemitones) >= 6.0f) {
             const float alpha = 0.72f;
             lpState = lpState + alpha * (wet - lpState);
             wet = lpState;
         }
 
-        buffer[i] = dry * (1.0f - params.mix) + wet * params.mix;
+        buffer[i] = (dry * (1.0f - params.mix) + wet * params.mix) * gainLin;
         writePos = (writePos + 1) % ringSize;
     }
 }
