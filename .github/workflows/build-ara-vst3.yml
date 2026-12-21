@@ -1,0 +1,52 @@
+name: Build MeLửa-dyne (ARA2 VST3 for Cubase)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.os_label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            os_label: Windows_x64
+            generator: Visual Studio 17 2022
+            extra_cmake: -A x64
+            vst3_glob: build/MeLuadyne_artefacts/Release/VST3/*.vst3
+          - os: macos-latest
+            os_label: macOS_Universal
+            generator: Xcode
+            extra_cmake: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+            vst3_glob: build/MeLuadyne_artefacts/Release/VST3/*.vst3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (JUCE 7.0.12 + ARA_SDK 2.2.0)
+        run: |
+          cmake -S vst3 -B build -G "${{ matrix.generator }}" ${{ matrix.extra_cmake }} -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build VST3 (Release)
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Package VST3 artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp -r ${{ matrix.vst3_glob }} dist/ || true
+          ls -la dist/
+
+      - name: Upload ${{ matrix.os_label }} VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeLuadyne_v1.0.0_ARA2_VST3_${{ matrix.os_label }}
+          path: dist/
+          retention-days: 30
