@@ -92,8 +92,11 @@ export const FloatingToolPalette: React.FC<FloatingToolPaletteProps> = ({
         const picked = hoveredToolRef.current;
         if (draggedRef.current) {
           if (picked) onSelectRef.current(picked);
-          onCloseRef.current();
+        } else {
+          // Single quick right-click returns straight to the Main pointer tool
+          onSelectRef.current('main');
         }
+        onCloseRef.current();
       }
     };
 

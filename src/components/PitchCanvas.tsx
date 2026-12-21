@@ -546,40 +546,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
-    // 3. Draw Ghost Original Organic Blob Wireframes (Melodyne dark maroon outline!)
-    for (const note of notes) {
-      const movedPitch = Math.abs(note.targetMidi - note.origMidi) > 0.04;
-      const movedTime =
-        Math.abs(note.start - note.origStart) > 0.008 ||
-        Math.abs(note.end - note.origEnd) > 0.008;
-      if (!movedPitch && !movedTime && !isBypassed) continue;
-
-      const gx = timeToScreenX(note.origStart);
-      const gw = Math.max(12, (note.origEnd - note.origStart) * pxPerSecond);
-      const gy = midiToScreenY(note.origMidi);
-      const maxHalfH = Math.max(16, pxPerSemitone * 1.15);
-
-      ctx.save();
-      traceOrganicBlobPath(
-        ctx,
-        gx,
-        gw,
-        gy,
-        maxHalfH,
-        note.waveformPeaks,
-        clamp(dbToLinear(note.gainDb), 0.35, 1.35),
-        flatLeftSet.has(note.id),
-        flatRightSet.has(note.id)
-      );
-      ctx.fillStyle = isClassic ? 'rgba(92, 18, 12, 0.04)' : 'rgba(235, 140, 120, 0.06)';
-      ctx.fill();
-      ctx.strokeStyle = isClassic ? '#5a120a' : 'rgba(240, 145, 120, 0.58)';
-      ctx.lineWidth = isBypassed ? 1.8 : 1.35;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 4. Draw Organic Melodyne Thermal Blobs (Yellow-White Core -> Orange -> Crimson-Magenta!)
+    // 3. Draw Organic Melodyne Thermal Blobs (Yellow-White Core -> Orange -> Crimson-Magenta!)
     for (const note of notes) {
       const x = timeToScreenX(note.start);
       const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
@@ -784,30 +751,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         ctx.stroke();
       }
       ctx.restore();
-
-      // Subtle floating note name & cents micro-label (with '!' warning when out of scale!)
-      if ((bw >= 38 && pxPerSemitone >= 18) || isSelected || isOutOfScale) {
-        ctx.save();
-        ctx.font = '600 10px "JetBrains Mono", monospace';
-        const cDev = getCentsDeviation(note.targetMidi);
-        const baseName = midiToNoteName(note.targetMidi);
-        const text = isSelected
-          ? `${baseName} ${formatCents(cDev)}${isOutOfScale ? ' !' : ''}`
-          : `${baseName}${isOutOfScale ? ' !' : ''}`;
-        ctx.fillStyle = isOutOfScale
-          ? isClassic
-            ? '#1d4ed8'
-            : '#7dd3fc'
-          : isClassic
-            ? isSelected
-              ? '#4a0b17'
-              : 'rgba(30, 34, 42, 0.72)'
-            : isSelected
-              ? '#fff2c2'
-              : 'rgba(255,255,255,0.68)';
-        ctx.fillText(text, x + 4, cy - maxHalfH * 0.82 - 4);
-        ctx.restore();
-      }
     }
 
     // 5. Draw Glowing Golden-Yellow Pitch Transition Arcs between adjacent notes (Pitch tool only!)

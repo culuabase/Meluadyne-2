@@ -103,56 +103,131 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     const int hop = std::max(128, static_cast<int>(sampleRate * 0.01));
     const int win = std::min(2048, static_cast<int>(sampleRate * 0.032));
 
-    bool active = false;
-    int64_t noteStart = 0;
-    float midiSum = 0.0f;
-    int frameCount = 0;
+    struct Frame {
+        int64_t pos = 0;
+        float midi = 0.0f;
+        float rms = 0.0f;
+    };
+
+    auto calcMedian = [](std::vector<float>& vals) -> float {
+        if (vals.empty()) return 0.0f;
+        const size_t mid = vals.size() / 2;
+        std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
+        float m = vals[mid];
+        if (vals.size() % 2 == 0) {
+            std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid - 1), vals.end());
+            m = 0.5f * (m + vals[mid - 1]);
+        }
+        return m;
+    };
+
+    std::vector<Frame> frames;
+    frames.reserve(static_cast<size_t>(numSamples / hop + 1));
+    float maxRms = 0.0f;
+
+    for (int64_t pos = 0; pos + win < numSamples; pos += hop) {
+        float sumSq = 0.0f;
+        for (int i = 0; i < win; i += 2) {
+            const float s = samples[pos + i];
+            sumSq += s * s;
+        }
+        const float rms = std::sqrt(sumSq / (static_cast<float>(win) * 0.5f));
+        if (rms > maxRms) maxRms = rms;
+        frames.push_back({ pos, 0.0f, rms });
+    }
+
+    const float rmsThreshold = std::max(0.012f, maxRms * 0.11f);
+    for (auto& f : frames) {
+        if (f.rms < rmsThreshold) continue;
+        const float hz = detectYinLinear(samples + f.pos, win, sampleRate);
+        if (hz >= 75.0f && hz <= 1050.0f) {
+            const float m = freqToMidi(hz);
+            if (m >= 36.0f && m <= 88.0f) {
+                f.midi = m;
+            }
+        }
+    }
+
+    // 5-frame median filter removes isolated octave-jump spikes
+    std::vector<float> smoothMidi(frames.size(), 0.0f);
+    for (size_t i = 0; i < frames.size(); ++i) smoothMidi[i] = frames[i].midi;
+    for (size_t i = 2; i + 2 < frames.size(); ++i) {
+        if (frames[i].midi <= 0.0f) continue;
+        std::vector<float> nb;
+        for (int k = -2; k <= 2; ++k) {
+            const float vm = frames[static_cast<size_t>(static_cast<int>(i) + k)].midi;
+            if (vm > 0.0f) nb.push_back(vm);
+        }
+        if (nb.size() >= 3) {
+            const float med = calcMedian(nb);
+            if (std::abs(frames[i].midi - med) > 4.0f) {
+                smoothMidi[i] = med;
+            }
+        }
+    }
+    for (size_t i = 0; i < frames.size(); ++i) frames[i].midi = smoothMidi[i];
+
+    // Segment contiguous voiced frames using stable tail median (prevents chopping vibrato!)
+    std::vector<Frame> current;
     int gapCount = 0;
 
-    auto commit = [&](int64_t endPos) {
-        if (active && frameCount >= 6) {
+    auto commit = [&]() {
+        if (current.size() >= 8) {
+            const size_t tStart = std::min(current.size() - 1, static_cast<size_t>(current.size() * 0.12f));
+            const size_t tEnd = std::max(tStart + 1, static_cast<size_t>(current.size() * 0.90f));
+            std::vector<float> stableMidis;
+            float maxSegRms = 0.001f;
+            for (size_t i = tStart; i < tEnd; ++i) stableMidis.push_back(current[i].midi);
+            for (const auto& f : current) maxSegRms = std::max(maxSegRms, f.rms);
+
             NoteBlob b;
-            b.startSample = noteStart;
-            b.endSample = endPos;
-            b.origMidi = midiSum / static_cast<float>(frameCount);
+            b.startSample = std::max<int64_t>(0, current.front().pos);
+            b.endSample = std::min<int64_t>(numSamples, current.back().pos + win / 2);
+            b.origMidi = calcMedian(stableMidis);
             b.targetMidi = b.origMidi;
-            blobs.push_back(b);
+
+            const size_t numPts = std::clamp<size_t>(current.size(), 8, 48);
+            b.contour.reserve(numPts);
+            b.envPeaks.reserve(numPts);
+            for (size_t i = 0; i < numPts; ++i) {
+                const size_t idx = (i * (current.size() - 1)) / std::max<size_t>(1, numPts - 1);
+                const float delta = std::clamp(current[idx].midi - b.origMidi, -2.5f, 2.5f);
+                const float env = std::clamp(current[idx].rms / maxSegRms, 0.08f, 1.0f);
+                b.contour.push_back(delta);
+                b.envPeaks.push_back(env);
+            }
+            blobs.push_back(std::move(b));
         }
-        active = false;
-        midiSum = 0.0f;
-        frameCount = 0;
+        current.clear();
         gapCount = 0;
     };
 
-    for (int64_t pos = 0; pos + win < numSamples; pos += hop) {
-        const float hz = detectYinLinear(samples + pos, win, sampleRate);
-        if (hz >= 75.0f && hz <= 1050.0f) {
-            const float m = freqToMidi(hz);
-            if (!active) {
-                active = true;
-                noteStart = pos;
-                midiSum = m;
-                frameCount = 1;
+    for (const auto& f : frames) {
+        if (f.midi > 0.0f && f.rms >= rmsThreshold) {
+            if (current.empty()) {
+                current.push_back(f);
                 gapCount = 0;
             } else {
-                const float avg = midiSum / static_cast<float>(frameCount);
-                if (std::abs(m - avg) > 0.75f && frameCount >= 7) {
-                    commit(pos);
-                    active = true;
-                    noteStart = pos;
-                    midiSum = m;
-                    frameCount = 1;
+                const size_t tailCount = std::min<size_t>(7, current.size());
+                std::vector<float> tail;
+                tail.reserve(tailCount);
+                for (size_t k = current.size() - tailCount; k < current.size(); ++k) {
+                    tail.push_back(current[k].midi);
+                }
+                const float recentMed = calcMedian(tail);
+                if (std::abs(f.midi - recentMed) > 1.15f && current.size() >= 9) {
+                    commit();
+                    current.push_back(f);
                 } else {
-                    midiSum += m;
-                    frameCount++;
+                    current.push_back(f);
                     gapCount = 0;
                 }
             }
-        } else if (active) {
-            if (++gapCount > 4) commit(pos);
+        } else if (!current.empty()) {
+            if (++gapCount > 6) commit();
         }
     }
-    commit(numSamples);
+    commit();
     return blobs;
 }
 

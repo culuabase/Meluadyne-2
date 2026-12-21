@@ -25,6 +25,8 @@ struct NoteBlob {
     float modulationPct = 100.0f;
     float formantShift = 0.0f;
     float gainDb = 0.0f;
+    std::vector<float> contour;   // Normalized pitch delta (semitones) from origMidi across note
+    std::vector<float> envPeaks;  // Normalized amplitude envelope [0..1] for organic blob shape
 };
 
 struct PitchParams {

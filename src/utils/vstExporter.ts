@@ -1051,7 +1051,8 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
 
     g.setColour(juce::Colours::white);
     g.setFont(18.0f);
-    g.drawText("${config.pluginName}${isAra ? ' (ARA2)' : ''}", 20, 14, 340, 26, juce::Justification::left);
+    const juce::String appTitle = juce::String::fromUTF8("${Array.from(new TextEncoder().encode(`${config.pluginName}${isAra ? ' (ARA2)' : ''}`)).map((b) => `\\x${b.toString(16).padStart(2, '0')}`).join('')}");
+    g.drawText(appTitle, 20, 14, 340, 26, juce::Justification::left);
 
     const auto plot = juce::Rectangle<float>(20.0f, 74.0f, static_cast<float>(getWidth() - 40), static_cast<float>(getHeight() - 240));
     g.setColour(juce::Colour(0xfff5f6f8));
@@ -1173,11 +1174,6 @@ jobs:
             generator_flag: ""
             extra_cmake: -A x64
             vst3_glob: build/${targetName}_artefacts/Release/VST3/*.vst3
-          - os: macos-latest
-            os_label: macOS_Universal
-            generator_flag: -G Xcode
-            extra_cmake: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-            vst3_glob: build/${targetName}_artefacts/Release/VST3/*.vst3
 
     steps:
       - name: Checkout repository
@@ -1248,7 +1244,7 @@ git push -u origin main
 
 ### Bước 3: Tải file \`.vst3\` đã build xong
 1. Mở repo trên GitHub → chuyển sang tab **Actions**.
-2. Bạn sẽ thấy workflow **Build ${config.pluginName}** đang tự chạy song song cho **Windows_x64** và **macOS_Universal** (mất khoảng 5–10 phút).
+2. Bạn sẽ thấy workflow **Build ${config.pluginName}** đang tự chạy cho **Windows_x64** (mất khoảng 4–8 phút).
 3. Khi hiện dấu tích xanh, bấm vào lần chạy đó → cuộn xuống mục **Artifacts**.
 4. Tải về file \`${targetName}_v${config.version || '1.0.0'}_${isAra ? 'ARA2_' : ''}VST3_Windows_x64.zip\` (hoặc bản macOS).
 
