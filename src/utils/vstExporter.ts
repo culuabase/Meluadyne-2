@@ -230,12 +230,15 @@ public:
 private:
     float detectYin(const float* ring, int writeIdx, int windowSize);
     static float detectYinLinear(const float* data, int windowSize, double sampleRate);
+    float sampleRingCubic(const float* ring, float index) const noexcept;
+    int findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift) const noexcept;
     void updateFormantFilter(float formantSemitones);
     float processFormantSample(float x);
 
     double sr = 44100.0;
     std::vector<float> inputRing;
     std::vector<float> outputRing;
+    std::vector<float> normRing;
     std::vector<float> grainWindow;
     std::vector<float> midiHistory;
 
@@ -252,6 +255,7 @@ private:
 
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+    float lpState = 0.0f;
 };
 
 } // namespace toneblob
@@ -417,12 +421,13 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
 
 void OfflinePitchEngine::prepare(double sampleRate, int /*maxBlockSize*/) {
     sr = sampleRate > 8000.0 ? sampleRate : 44100.0;
-    grainSize = static_cast<int>(std::clamp(sr * 0.042, 512.0, 2048.0));
+    grainSize = static_cast<int>(std::clamp(sr * 0.044, 512.0, 2048.0));
     hopSize = std::max(128, grainSize / 4);
     ringSize = std::max(8192, grainSize * 6);
 
     inputRing.assign(static_cast<size_t>(ringSize), 0.0f);
     outputRing.assign(static_cast<size_t>(ringSize), 0.0f);
+    normRing.assign(static_cast<size_t>(ringSize), 0.0f);
     grainWindow.resize(static_cast<size_t>(grainSize));
     for (int i = 0; i < grainSize; ++i) {
         grainWindow[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(2.0f * kPi * i / (grainSize - 1)));
@@ -434,6 +439,7 @@ void OfflinePitchEngine::prepare(double sampleRate, int /*maxBlockSize*/) {
 void OfflinePitchEngine::reset() {
     std::fill(inputRing.begin(), inputRing.end(), 0.0f);
     std::fill(outputRing.begin(), outputRing.end(), 0.0f);
+    std::fill(normRing.begin(), normRing.end(), 0.0f);
     std::fill(midiHistory.begin(), midiHistory.end(), 0.0f);
     writePos = 0;
     hopCounter = 0;
@@ -441,6 +447,58 @@ void OfflinePitchEngine::reset() {
     lastDetectedMidi = 0.0f;
     lastTargetMidi = 0.0f;
     x1 = x2 = y1 = y2 = 0.0f;
+    lpState = 0.0f;
+}
+
+float OfflinePitchEngine::sampleRingCubic(const float* ring, float index) const noexcept {
+    while (index < 0.0f) index += static_cast<float>(ringSize);
+    while (index >= static_cast<float>(ringSize)) index -= static_cast<float>(ringSize);
+    const int i1 = static_cast<int>(index);
+    const float t = index - static_cast<float>(i1);
+    const int i0 = (i1 - 1 + ringSize) % ringSize;
+    const int i2 = (i1 + 1) % ringSize;
+    const int i3 = (i1 + 2) % ringSize;
+
+    const float y0 = ring[static_cast<size_t>(i0)];
+    const float y1 = ring[static_cast<size_t>(i1)];
+    const float y2 = ring[static_cast<size_t>(i2)];
+    const float y3 = ring[static_cast<size_t>(i3)];
+
+    const float c0 = y1;
+    const float c1 = 0.5f * (y2 - y0);
+    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
+int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift) const noexcept {
+    const int ovLen = std::min(96, hopSize);
+    const float halfG = grainSize * 0.5f;
+    int bestOff = 0;
+    float bestCorr = -1.0e9f;
+
+    for (int off = -maxShift; off <= maxShift; off += 2) {
+        float dot = 0.0f, eA = 0.0f, eB = 0.0f;
+        for (int k = 0; k < ovLen; k += 2) {
+            const int dst = (outBase + k) % ringSize;
+            const float nrm = normRing[static_cast<size_t>(dst)];
+            const float prevSample = nrm > 1.0e-4f ? outputRing[static_cast<size_t>(dst)] / nrm : 0.0f;
+            const float candSample = sampleRingCubic(
+                inputRing.data(),
+                static_cast<float>(nominalCenter + off) + (static_cast<float>(k) - halfG) * pitchRatio
+            );
+            dot += prevSample * candSample;
+            eA += prevSample * prevSample;
+            eB += candSample * candSample;
+        }
+        const float denom = std::sqrt(eA * eB);
+        const float corr = denom > 1.0e-9f ? dot / denom : 0.0f;
+        if (corr > bestCorr) {
+            bestCorr = corr;
+            bestOff = off;
+        }
+    }
+    return bestOff;
 }
 
 float OfflinePitchEngine::detectYin(const float* ring, int wIdx, int windowSize) {
@@ -542,28 +600,44 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
             midiHistory[static_cast<size_t>(historyPos)] = lastDetectedMidi;
             historyPos = (historyPos + 1) % static_cast<int>(midiHistory.size());
 
-            const float pitchRatio = std::pow(2.0f, std::clamp(smoothedShiftSemitones, -12.0f, 12.0f) / 12.0f);
-            const int srcCenter = (writePos - grainSize + ringSize) % ringSize;
+            const float clampedShift = std::clamp(smoothedShiftSemitones, -24.0f, 24.0f);
+            const float pitchRatio = std::pow(2.0f, clampedShift / 12.0f);
+            const int nominalCenter = (writePos - grainSize + ringSize) % ringSize;
             const int outBase = (writePos + grainSize) % ringSize;
+            const int maxAlignShift = std::min(static_cast<int>(sr * 0.008), hopSize);
+            const int alignedOff = findAlignedGrainOffset(nominalCenter, outBase, pitchRatio, maxAlignShift);
+            const int srcCenter = (nominalCenter + alignedOff + ringSize) % ringSize;
 
             for (int g = 0; g < grainSize; ++g) {
-                const float srcOff = (g - grainSize * 0.5f) * pitchRatio;
-                float idx = static_cast<float>(srcCenter) + srcOff;
-                while (idx < 0.0f) idx += ringSize;
-                while (idx >= ringSize) idx -= ringSize;
-                const int i0 = static_cast<int>(idx);
-                const int i1 = (i0 + 1) % ringSize;
-                const float frac = idx - static_cast<float>(i0);
-                const float sample = inputRing[static_cast<size_t>(i0)] * (1.0f - frac) + inputRing[static_cast<size_t>(i1)] * frac;
-                outputRing[static_cast<size_t>((outBase + g) % ringSize)] += sample * grainWindow[static_cast<size_t>(g)] * 0.5f;
+                const float srcOff = (static_cast<float>(g) - grainSize * 0.5f) * pitchRatio;
+                const float sample = sampleRingCubic(inputRing.data(), static_cast<float>(srcCenter) + srcOff);
+                const float w = grainWindow[static_cast<size_t>(g)];
+                const int dst = (outBase + g) % ringSize;
+                outputRing[static_cast<size_t>(dst)] += sample * w;
+                normRing[static_cast<size_t>(dst)] += w;
             }
         }
 
         const int readPos = (writePos + 1) % ringSize;
-        float wet = outputRing[static_cast<size_t>(readPos)];
+        const float nrm = normRing[static_cast<size_t>(readPos)];
+        float wet = nrm > 0.05f ? outputRing[static_cast<size_t>(readPos)] / nrm : outputRing[static_cast<size_t>(readPos)];
         outputRing[static_cast<size_t>(readPos)] = 0.0f;
-        if (std::abs(params.formantShift) > 0.05f) {
+        normRing[static_cast<size_t>(readPos)] = 0.0f;
+
+        // Automatic subtle formant compensation on large downward shifts + user formant shift
+        const float autoComp = smoothedShiftSemitones < -4.0f
+            ? std::clamp((-smoothedShiftSemitones - 4.0f) * 0.35f, 0.0f, 4.5f)
+            : 0.0f;
+        if (std::abs(params.formantShift + autoComp) > 0.05f) {
+            updateFormantFilter(params.formantShift + autoComp);
             wet = processFormantSample(wet);
+        }
+
+        // Gentle anti-grit smoothing when shifting far (>= 6 semitones)
+        if (std::abs(smoothedShiftSemitones) >= 6.0f) {
+            const float alpha = 0.72f;
+            lpState = lpState + alpha * (wet - lpState);
+            wet = lpState;
         }
 
         buffer[i] = dry * (1.0f - params.mix) + wet * params.mix;
