@@ -121,14 +121,14 @@ juce_add_plugin(${targetName}
     PLUGIN_CODE ${plugCode}
     FORMATS VST3
     VST3_CATEGORIES Fx PitchShift Vocal
-    PRODUCT_NAME "${config.pluginName}"${
+    PRODUCT_NAME "${targetName}"${
       isAra
         ? `
     IS_ARA_EFFECT TRUE
     ARA_FACTORY_ID "${factoryId}"
     ARA_DOCUMENT_ARCHIVE_ID "${archiveId}"
     ARA_ANALYSIS_TYPES Notes TempoEntries BarSignatures KeySignatures
-    ARA_TRANSFORMATION_FLAGS Timestretch TimeStretchReflectingTempo`
+    ARA_TRANSFORMATION_FLAGS Timestretch TimestretchReflectingTempo`
         : ''
     }
 )
@@ -157,6 +157,11 @@ target_compile_definitions(${targetName}
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
+)
+
+target_compile_options(${targetName}
+    PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/utf-8>
 )
 
 target_link_libraries(${targetName}
@@ -1166,14 +1171,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             os_label: Windows_x64
-            generator: Visual Studio 17 2022
+            generator_flag: ""
             extra_cmake: -A x64
             vst3_glob: build/${targetName}_artefacts/Release/VST3/*.vst3
           - os: macos-latest
             os_label: macOS_Universal
-            generator: Xcode
+            generator_flag: -G Xcode
             extra_cmake: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
             vst3_glob: build/${targetName}_artefacts/Release/VST3/*.vst3
 
@@ -1183,7 +1188,7 @@ jobs:
 
       - name: Configure CMake (${isAra ? 'JUCE 7.0.12 + ARA_SDK 2.2.0' : 'JUCE 7.0.12'})
         run: |
-          cmake -B build -G "\${{ matrix.generator }}" \${{ matrix.extra_cmake }} -DCMAKE_BUILD_TYPE=Release
+          cmake -B build \${{ matrix.generator_flag }} \${{ matrix.extra_cmake }} -DCMAKE_BUILD_TYPE=Release
 
       - name: Build VST3 (Release)
         run: |
@@ -1193,7 +1198,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp -r \${{ matrix.vst3_glob }} dist/ || true
+          cp -r \${{ matrix.vst3_glob }} dist/
           ls -la dist/
 
       - name: Upload \${{ matrix.os_label }} VST3
