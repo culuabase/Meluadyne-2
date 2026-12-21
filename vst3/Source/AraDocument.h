@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <JuceHeader.h>
 #include "PitchEngine.h"
 
@@ -8,6 +9,7 @@ public:
 
     std::vector<toneblob::NoteBlob> detectedNotes;
     bool isAnalyzed = false;
+    std::atomic<int64_t> lastPlayheadSample { -1 };
 
     void analyzeFromHost();
 };

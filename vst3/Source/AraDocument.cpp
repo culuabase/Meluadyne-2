@@ -77,7 +77,22 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
         tempRegionBuffer.clear();
 
         if (reader.read(&tempRegionBuffer, 0, count, srcSamplePos, true, buffer.getNumChannels() > 1)) {
-            pitchEngine.process(tempRegionBuffer.getWritePointer(0), count, currentParams);
+            bool hasNoteOverride = false;
+            float noteShift = 0.0f;
+            if (auto* tbSrc = dynamic_cast<ToneBlobARAAudioSource*>(source)) {
+                tbSrc->lastPlayheadSample.store(srcSamplePos, std::memory_order_relaxed);
+                for (const auto& blob : tbSrc->detectedNotes) {
+                    if (srcSamplePos >= blob.startSample && srcSamplePos <= blob.endSample) {
+                        const float diff = blob.targetMidi - blob.origMidi;
+                        if (std::abs(diff) > 0.01f) {
+                            hasNoteOverride = true;
+                            noteShift = diff;
+                        }
+                        break;
+                    }
+                }
+            }
+            pitchEngine.process(tempRegionBuffer.getWritePointer(0), count, currentParams, hasNoteOverride, noteShift);
             for (int ch = 0; ch < buffer.getNumChannels(); ++ch) {
                 buffer.addFrom(ch, dstOffset, tempRegionBuffer, 0, 0, count);
             }

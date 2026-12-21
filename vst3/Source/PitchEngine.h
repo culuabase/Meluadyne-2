@@ -44,7 +44,8 @@ class OfflinePitchEngine {
 public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(float* buffer, int numSamples, const PitchParams& params);
+    void process(float* buffer, int numSamples, const PitchParams& params,
+                 bool useOverrideShift = false, float overrideShiftSemitones = 0.0f);
 
     // Offline full-clip analysis used by ARA2 AudioSource (Melodyne-style Audio Random Access!)
     static std::vector<NoteBlob> analyzeOfflineClip(const float* samples, int64_t numSamples, double sampleRate);
