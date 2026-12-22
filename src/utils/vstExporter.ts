@@ -15,8 +15,8 @@ export interface GeneratedVstFile {
   content: string;
 }
 
-export const LATEST_VST_VERSION = '1.2.8';
-export const LATEST_PLUGIN_CODE = 'ML29';
+export const LATEST_VST_VERSION = '1.2.9';
+export const LATEST_PLUGIN_CODE = 'ML30';
 
 function sanitizeIdentifier(raw: string): string {
   const cleaned = raw

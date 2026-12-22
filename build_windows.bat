@@ -1,5 +1,5 @@
 @echo off
-set VERSION=1.2.8
+set VERSION=1.2.9
 set PKG_DIR=MeLuadyne_v%VERSION%_ARA2_VST3_Windows_x64
 echo === Building MeLuadyne v%VERSION% (ARA2 VST3 for Cubase) ===
 cmake -B build_v%VERSION% -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release

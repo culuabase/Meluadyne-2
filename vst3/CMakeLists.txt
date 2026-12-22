@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MeLuadyne VERSION 1.2.8)
+project(MeLuadyne VERSION 1.2.9)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,11 +52,11 @@ juce_add_plugin(MeLuadyne
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
     PLUGIN_MANUFACTURER_CODE LocA
-    PLUGIN_CODE ML29
+    PLUGIN_CODE ML30
     FORMATS VST3
     VST3_CATEGORIES Fx PitchShift Vocal
     PRODUCT_NAME "${MELUADYNE_PRODUCT_NAME}"
-    BUNDLE_ID "com.localaudio.meluadyne.v128"
+    BUNDLE_ID "com.localaudio.meluadyne.v129"
     IS_ARA_EFFECT TRUE
     ARA_ANALYSIS_TYPES kARAContentTypeNotes kARAContentTypeTempoEntries kARAContentTypeBarSignatures kARAContentTypeKeySignatures
     ARA_TRANSFORMATION_FLAGS kARAPlaybackTransformationTimestretch kARAPlaybackTransformationTimestretchReflectingTempo

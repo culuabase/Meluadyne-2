@@ -325,7 +325,7 @@ export function analyzeMonoSamples(
     hp[i] = y;
   }
 
-  const lpCutoff = Math.min(1350, sampleRate * 0.22);
+  const lpCutoff = Math.min(1100, sampleRate * 0.22);
   const w0 = (2 * Math.PI * lpCutoff) / sampleRate;
   const cosW = Math.cos(w0);
   const alphaLP = Math.sin(w0) / (2 * 0.70710678);
@@ -340,6 +340,14 @@ export function analyzeMonoSamples(
   let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
   for (let i = 0; i < nLen; i++) {
     const x0 = hp[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = x0;
+    y2 = y1; y1 = y0;
+    clean[i] = y0;
+  }
+  x1 = x2 = y1 = y2 = 0;
+  for (let i = 0; i < nLen; i++) {
+    const x0 = clean[i];
     const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
     x2 = x1; x1 = x0;
     y2 = y1; y1 = y0;
@@ -490,12 +498,12 @@ export function analyzeMonoSamples(
 
   for (let i = 0; i < totalFrames; i++) {
     const f = frames[i];
-    const unvoicedScore = f.rms < hissGuardRms ? 1.24 : 1.08;
+    const unvoicedScore = f.rms < hissGuardRms ? 1.3 : 1.12;
     if (i === 0 || (f.cands.length === 0 && frames[i - 1].cands.length === 0)) {
       for (let s = 0; s < K_STATES; s++) {
         if (s < f.cands.length) {
           const rd = hasRegister ? Math.abs(f.cands[s].midi - regMidi) : 0;
-          dpCurr[s] = f.cands[s].clarity * 2.25 - (rd > 9 ? (rd - 9) * 0.055 : 0);
+          dpCurr[s] = f.cands[s].clarity * 2.25 - (rd > 7.5 ? (rd - 7.5) * 0.09 : 0);
         } else {
           dpCurr[s] = s === K_UNVOICED ? unvoicedScore : -1e9;
         }
@@ -510,12 +518,18 @@ export function analyzeMonoSamples(
       let emit = -1e9;
       if (s < f.cands.length) {
         let regPen = 0;
-        if (hasRegister && f.cands[s].midi - regMidi > 8.5) regPen = (f.cands[s].midi - regMidi - 8.5) * 0.075;
-        else if (hasRegister && regMidi - f.cands[s].midi > 10) regPen = (regMidi - f.cands[s].midi - 10) * 0.05;
-        const lowBias =
-          s > 0 && f.cands[s].midi < f.cands[0].midi - 9 && f.cands[s].clarity >= f.cands[0].clarity - 0.14
-            ? 0.22
-            : 0;
+        if (hasRegister && f.cands[s].midi - regMidi > 7.5) regPen = (f.cands[s].midi - regMidi - 7.5) * 0.1;
+        else if (hasRegister && regMidi - f.cands[s].midi > 9) regPen = (regMidi - f.cands[s].midi - 9) * 0.07;
+        let lowBias = 0;
+        if (s > 0) {
+          const drop = f.cands[0].midi - f.cands[s].midi;
+          const isSubHarm = Math.abs(drop - 12) < 1.3 || Math.abs(drop - 19) < 1.4;
+          const closerToReg =
+            !hasRegister || Math.abs(f.cands[s].midi - regMidi) <= Math.abs(f.cands[0].midi - regMidi) + 1.5;
+          if (isSubHarm && closerToReg && f.cands[s].clarity >= f.cands[0].clarity - 0.18) {
+            lowBias = 0.34;
+          }
+        }
         emit = f.cands[s].clarity * 2.25 + lowBias - regPen;
       } else if (s === K_UNVOICED) {
         emit = unvoicedScore;
@@ -534,10 +548,10 @@ export function analyzeMonoSamples(
           const d = Math.abs(f.cands[s].midi - pf.cands[p].midi);
           if (d <= 0.65) trans = 0;
           else if (d <= 2.0) trans = 0.08 * (d - 0.65);
-          else if (d <= 7.0) trans = 0.11 + 0.12 * (d - 2.0);
-          else trans = 0.9 + 0.18 * (d - 7.0);
+          else if (d <= 7.5) trans = 0.11 + 0.14 * (d - 2.0);
+          else trans = 1.15 + 0.22 * (d - 7.5);
         } else if (p !== s) {
-          trans = 0.26;
+          trans = 0.28;
         }
         const candScore = dpPrev[p] - trans + emit;
         if (candScore > bestScore) {
@@ -632,10 +646,10 @@ export function analyzeMonoSamples(
       let lo = 0;
       let hi = current.length;
       let t = 0;
-      while (t < 3 && hi - lo > minSegFrames && Math.abs(current[lo].midi - bodyMed) > 2.2) { lo++; t++; }
+      while (t < 4 && hi - lo > minSegFrames && Math.abs(current[lo].midi - bodyMed) > 1.9) { lo++; t++; }
       t = 0;
-      while (t < 3 && hi - lo > minSegFrames && Math.abs(current[hi - 1].midi - bodyMed) > 2.2) { hi--; t++; }
-      if (hi - lo >= minSegFrames) {
+      while (t < 4 && hi - lo > minSegFrames && Math.abs(current[hi - 1].midi - bodyMed) > 1.9) { hi--; t++; }
+      if (hi - lo >= minSegFrames && !(segPeakRms < maxRms * 0.03 && avgClarity < 0.6)) {
         rawSegments.push({ seg: current.slice(lo, hi), avgClarity });
       }
     }
@@ -702,7 +716,7 @@ export function analyzeMonoSamples(
       rawDeltas.push(Math.max(-6.0, Math.min(6.0, seg[seg.length - 1].midi - origMidi)));
     }
 
-    // 5-tap outlier filter on contour before light 3-tap denoise
+    // 1) 5-tap median outlier killer
     const medDeltas = rawDeltas.map((v, k) => {
       const w: number[] = [];
       for (let d = -2; d <= 2; d++) {
@@ -710,18 +724,44 @@ export function analyzeMonoSamples(
         if (j >= 0 && j < rawDeltas.length) w.push(rawDeltas[j]);
       }
       const m5 = median(w);
-      return Math.abs(v - m5) > 1.5 ? m5 : v;
+      return Math.abs(v - m5) > 1.25 ? m5 : v;
     });
 
+    // 2) Edge spike suppression (prevents sharp plosive flicks right at note start/end)
+    const nPts = medDeltas.length;
+    const edgeN = Math.max(1, Math.min(5, Math.floor(nPts / 8)));
+    if (nPts > 2) {
+      const leftRef = medDeltas[Math.min(nPts - 1, edgeN)];
+      const rightRef = medDeltas[Math.max(0, nPts - 1 - edgeN)];
+      for (let i = 0; i < edgeN; i++) {
+        const diff = medDeltas[i] - leftRef;
+        if (Math.abs(diff) > 2.2) medDeltas[i] = leftRef + Math.max(-2.2, Math.min(2.2, diff)) * 0.65;
+      }
+      for (let i = 0; i < edgeN; i++) {
+        const ri = nPts - 1 - i;
+        const diff = medDeltas[ri] - rightRef;
+        if (Math.abs(diff) > 2.2) medDeltas[ri] = rightRef + Math.max(-2.2, Math.min(2.2, diff)) * 0.65;
+      }
+    }
+
+    // 3) Melodyne-style zero-phase 4-pass Gaussian smoothing (~13ms sigma)
+    let bufA = [...medDeltas];
+    let bufB = new Array<number>(nPts).fill(0);
+    for (let pass = 0; pass < 4; pass++) {
+      for (let k = 0; k < nPts; k++) {
+        const p0 = bufA[Math.max(0, k - 1)];
+        const p1 = bufA[k];
+        const p2 = bufA[Math.min(nPts - 1, k + 1)];
+        bufB[k] = p0 * 0.22 + p1 * 0.56 + p2 * 0.22;
+      }
+      const tmp = bufA; bufA = bufB; bufB = tmp;
+    }
+
     const contour: PitchContourPoint[] = rawIndices.map((segIdx, k) => {
-      const p0 = medDeltas[Math.max(0, k - 1)];
-      const p1 = medDeltas[k];
-      const p2 = medDeltas[Math.min(medDeltas.length - 1, k + 1)];
-      const delta = p0 * 0.14 + p1 * 0.72 + p2 * 0.14;
       const t = seg.length > 1 ? segIdx / (seg.length - 1) : 0;
       return {
         t,
-        origDelta: Math.max(-6.0, Math.min(6.0, delta)),
+        origDelta: Math.max(-6.0, Math.min(6.0, bufA[k])),
         amp: Math.min(1, seg[segIdx].rms / maxSegRms),
       };
     });
@@ -748,7 +788,7 @@ export function analyzeMonoSamples(
         formantShift: 0,
         gainDb: 0,
         transitionMs: 18,
-        transitionSmoothPct: 20,
+        transitionSmoothPct: 0,
         isSibilant: false,
         contour,
         waveformPeaks: normalizedPeaks,
@@ -763,7 +803,7 @@ export function analyzeMonoSamples(
     const durSec = n.end - n.start;
     const hasPrev = notes.length > 0 && n.start - notes[notes.length - 1].end < 0.14;
     const hasNext = i + 1 < rawNotes.length && rawNotes[i + 1].note.start - n.end < 0.14;
-    if (durSec < 0.14 && (hasPrev || hasNext)) {
+    if (durSec < 0.18 && (hasPrev || hasNext)) {
       const refMidi =
         hasPrev && hasNext
           ? 0.5 * (notes[notes.length - 1].origMidi + rawNotes[i + 1].note.origMidi)
@@ -771,13 +811,13 @@ export function analyzeMonoSamples(
             ? notes[notes.length - 1].origMidi
             : rawNotes[i + 1].note.origMidi;
       const diff = n.origMidi - refMidi;
-      if (diff > 9.2 && Math.abs(diff - 12) < 2.8) {
+      if (diff > 9.0 && Math.abs(diff - 12) < 3.0) {
         n.origMidi -= 12;
         n.targetMidi -= 12;
-      } else if (diff < -9.2 && Math.abs(diff + 12) < 2.8) {
+      } else if (diff < -9.0 && Math.abs(diff + 12) < 3.0) {
         n.origMidi += 12;
         n.targetMidi += 12;
-      } else if (durSec < 0.065 && Math.abs(diff) > 7.5 && rawNotes[i].avgClarity < 0.78) {
+      } else if (durSec < 0.085 && Math.abs(diff) > 7.0 && rawNotes[i].avgClarity < 0.8) {
         continue;
       }
     }

@@ -478,7 +478,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const getTransitionArcGeometry = useCallback(
     (a: PitchNote, b: PitchNote) => {
-      const smoothPct = clamp(b.transitionSmoothPct ?? 20, 0, 100);
+      const smoothPct = clamp(b.transitionSmoothPct ?? 0, 0, 100);
       const aWidth = Math.max(12, (a.end - a.start) * pxPerSecond);
       const bWidth = Math.max(12, (b.end - b.start) * pxPerSecond);
       const pullA = Math.min(aWidth * 0.34, 2.5 + (smoothPct / 100) * Math.max(18, aWidth * 0.28));
@@ -1217,6 +1217,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const drawSingleCurvePath = () => {
         ctx.beginPath();
         let started = false;
+        let prevEndX = 0;
+        let prevEndY = 0;
         for (let idx = 0; idx < sorted.length; idx++) {
           const note = sorted[idx];
           const x = timeToScreenX(note.start);
@@ -1229,7 +1231,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const samplesCount = Math.max(24, Math.min(360, Math.max(contourLen * 2, Math.ceil(bw / 1.4))));
           const prev = idx > 0 ? sorted[idx - 1] : null;
           const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
-          const connected = prev && note.start - prev.end <= 0.16 && Math.abs(note.targetMidi - prev.targetMidi) <= 14;
+          const connected = prev && note.start - prev.end >= -0.02 && note.start - prev.end <= 0.1 && Math.abs(note.targetMidi - prev.targetMidi) <= 7;
 
           for (let i = 0; i <= samplesCount; i++) {
             const tNorm = i / samplesCount;
@@ -1246,8 +1248,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             if (!started || (i === 0 && !connected)) {
               ctx.moveTo(px, py);
               started = true;
+            } else if (i === 0 && connected) {
+              const midX = (prevEndX + px) * 0.5;
+              ctx.bezierCurveTo(midX, prevEndY, midX, py, px, py);
             } else {
               ctx.lineTo(px, py);
+            }
+            if (i === samplesCount) {
+              prevEndX = px;
+              prevEndY = py;
             }
           }
         }
@@ -2627,7 +2636,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
         if (drag.kind === 'transition-smooth') {
           drag.hasMutated = true;
-          const basePct = init.transitionSmoothPct ?? 20;
+          const basePct = init.transitionSmoothPct ?? 0;
           const nextPct = clamp(Math.round(basePct + dy * 1.15 - dx * 0.25), 0, 100);
           const mappedMs = Math.round(6 + (nextPct / 100) * 86);
           return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
@@ -2652,8 +2661,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             text: `${midiToNoteName(p.targetMidi)} ${formatCents(getCentsDeviation(p.targetMidi))}`,
           });
         } else if (drag.kind === 'transition-smooth') {
-          const pct = p.transitionSmoothPct ?? 20;
-          const desc = pct <= 12 ? 'Gắt' : pct >= 82 ? 'Mềm mượt' : 'Tự nhiên';
+          const pct = p.transitionSmoothPct ?? 0;
+          const desc = pct === 0 ? 'Tắt' : pct <= 20 ? 'Gắt' : pct >= 82 ? 'Mềm mượt' : 'Tự nhiên';
           setDragLabel({
             x: x + 16,
             y: y - 22,
@@ -2902,14 +2911,14 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return;
     }
 
-    // Double-click a yellow transition arc to reset glide smoothness to calm natural default (20%)
+    // Double-click a transition arc to reset glide smoothness to off (0%)
     if (tool === 'pitch') {
       const transHit = hitTestTransitionArc(x, y);
       if (transHit) {
         const updated = notes.map((n) =>
-          n.id === transHit.rightNote.id ? { ...n, transitionSmoothPct: 20, transitionMs: 18 } : n
+          n.id === transHit.rightNote.id ? { ...n, transitionSmoothPct: 0, transitionMs: 18 } : n
         );
-        onNotesChange(updated, true, 'Khôi phục chuyển nốt mặc định (20%)');
+        onNotesChange(updated, true, 'Tắt chuyển nốt Smooth (0%)');
         return;
       }
     }
@@ -2963,11 +2972,20 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
       return;
     }
-    const target = snapToScale
-      ? snapMidiToScale(hit.note.targetMidi, keyRoot, scaleType)
-      : Math.round(hit.note.targetMidi);
+    const snapSelection = selectedIds.has(hit.note.id) && selectedIds.size > 1;
+    if (snapSelection) {
+      // Ctrl+A / multi-select + double-click: center EVERY selected note on its exact nearest semitone (+0c)
+      const updated = notes.map((n) =>
+        selectedIds.has(n.id) ? { ...n, targetMidi: Math.round(n.targetMidi) } : n
+      );
+      onNotesChange(updated, true, 'Căn giữa tất cả nốt đã chọn về bán cung gần nhất');
+      onAuditionMidi(Math.round(hit.note.targetMidi));
+      return;
+    }
+    const target = Math.round(hit.note.targetMidi);
     const updated = notes.map((n) => (n.id === hit.note.id ? { ...n, targetMidi: target } : n));
-    onNotesChange(updated, true, 'Căn giữa cao độ');
+    onSelectNotes(new Set([hit.note.id]));
+    onNotesChange(updated, true, 'Căn giữa về nốt gần nhất');
     onAuditionMidi(target);
   };
 

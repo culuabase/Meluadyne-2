@@ -294,31 +294,51 @@ function evaluateBoundaryGlideSemitones(
   nextNote?: PitchNote | null
 ): number {
   let glide = 0;
+  const hasPrev = Boolean(
+    prevNote &&
+      note.start - prevNote.end >= -0.05 &&
+      note.start - prevNote.end <= 0.12 &&
+      Math.abs(prevNote.targetMidi - note.targetMidi) <= 12
+  );
+  const hasNext = Boolean(
+    nextNote &&
+      nextNote.start - note.end >= -0.05 &&
+      nextNote.start - note.end <= 0.12 &&
+      Math.abs(nextNote.targetMidi - note.targetMidi) <= 12
+  );
 
-  // Incoming transition from previous adjacent note (controlled by note.transitionSmoothPct)
-  if (prevNote && note.start - prevNote.end <= 0.28) {
-    const smoothPct = clamp(note.transitionSmoothPct ?? 20, 0, 100);
+  // Incoming transition from previous adjacent note (default 0% = off)
+  if (hasPrev && prevNote) {
+    const smoothPct = clamp(note.transitionSmoothPct ?? 0, 0, 100);
     if (smoothPct > 1) {
-      const span = 0.04 + (smoothPct / 100) * 0.34; // up to 38% of note onset
+      const maxSpan = hasNext ? 0.36 : 0.45;
+      const span = Math.min(maxSpan, 0.02 + (smoothPct / 100) * 0.28);
       if (tNorm < span) {
         const u = tNorm / span;
-        const ease = 0.5 * (1 + Math.cos(u * Math.PI)); // 1 -> 0 smoothly
-        const midPitch = (prevNote.targetMidi + note.targetMidi) * 0.5;
-        glide += (midPitch - note.targetMidi) * ease;
+        const ease = 0.5 * (1 + Math.cos(u * Math.PI));
+        const weight = (smoothPct / 100) * 0.5;
+        const targetEnd = note.targetMidi + (prevNote.targetMidi - note.targetMidi) * weight;
+        const lo = Math.min(note.targetMidi, prevNote.targetMidi);
+        const hi = Math.max(note.targetMidi, prevNote.targetMidi);
+        glide += (clamp(targetEnd, lo, hi) - note.targetMidi) * ease;
       }
     }
   }
 
-  // Outgoing transition into next adjacent note (controlled by nextNote.transitionSmoothPct)
-  if (nextNote && nextNote.start - note.end <= 0.28) {
-    const smoothPct = clamp(nextNote.transitionSmoothPct ?? 20, 0, 100);
+  // Outgoing transition into next adjacent note (default 0% = off)
+  if (hasNext && nextNote) {
+    const smoothPct = clamp(nextNote.transitionSmoothPct ?? 0, 0, 100);
     if (smoothPct > 1) {
-      const span = 0.04 + (smoothPct / 100) * 0.34; // up to 38% of note tail
+      const maxSpan = hasPrev ? 0.36 : 0.45;
+      const span = Math.min(maxSpan, 0.02 + (smoothPct / 100) * 0.28);
       if (tNorm > 1 - span) {
         const u = (1 - tNorm) / span;
-        const ease = 0.5 * (1 + Math.cos(u * Math.PI)); // 1 -> 0 smoothly at end
-        const midPitch = (note.targetMidi + nextNote.targetMidi) * 0.5;
-        glide += (midPitch - note.targetMidi) * ease;
+        const ease = 0.5 * (1 + Math.cos(u * Math.PI));
+        const weight = (smoothPct / 100) * 0.5;
+        const targetEnd = note.targetMidi + (nextNote.targetMidi - note.targetMidi) * weight;
+        const lo = Math.min(note.targetMidi, nextNote.targetMidi);
+        const hi = Math.max(note.targetMidi, nextNote.targetMidi);
+        glide += (clamp(targetEnd, lo, hi) - note.targetMidi) * ease;
       }
     }
   }

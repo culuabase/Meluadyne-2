@@ -1007,7 +1007,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addSeparator();
         m.addItem(35, "Keyboard Shortcuts...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.8 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.9 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Space (Solo OFF): Play/Stop with Cubase music", false);
         m.addItem(48, "Space (Solo ON): Solo vocal inside VST3", false);
@@ -1292,7 +1292,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
                 src->detectedNotes[i].startSample = src->detectedNotes[i].origStartSample;
                 src->detectedNotes[i].endSample = src->detectedNotes[i].origEndSample;
                 src->detectedNotes[i].transitionMs = 18.0f;
-                src->detectedNotes[i].transitionSmoothPct = 20.0f;
+                src->detectedNotes[i].transitionSmoothPct = 0.0f;
             }
             syncNotesToAudio();
             repaint();
@@ -1332,7 +1332,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
                 b.gainDb = 0.0f;
                 b.attackPct = 100.0f;
                 b.transitionMs = 18.0f;
-                b.transitionSmoothPct = 20.0f;
+                b.transitionSmoothPct = 0.0f;
                 b.vibEnabled = false;
                 b.customCurve.clear();
             }
@@ -3629,7 +3629,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText("studio", rx - 83, 0, 37, my, juce::Justification::centredLeft);
         g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
         g.setFont(juce::Font(9.5f, juce::Font::plain));
-        g.drawText("v1.2.8", rx - 46, 0, 38, my, juce::Justification::centredRight);
+        g.drawText("v1.2.9", rx - 46, 0, 38, my, juce::Justification::centredRight);
     }
 
     // 2. Main Toolbar (42px)
@@ -4484,6 +4484,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
 
             juce::Path pitchCurve;
             bool started = false;
+            float prevEndX = 0.0f, prevEndY = 0.0f;
             for (size_t i = 0; i < notes.size(); ++i) {
                 const auto& b = notes[i];
                 const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
@@ -4494,8 +4495,8 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 const auto* prev = i > 0 ? &notes[i - 1] : nullptr;
                 const auto* next = i + 1 < notes.size() ? &notes[i + 1] : nullptr;
                 const double prevGap = prev ? static_cast<double>(b.startSample - prev->endSample) / sr : 99.0;
-                const bool connected = prev != nullptr && prevGap >= -0.02 && prevGap <= 0.16
-                    && std::abs(b.targetMidi - prev->targetMidi) <= 14.0f;
+                const bool connected = prev != nullptr && prevGap >= -0.02 && prevGap <= 0.10
+                    && std::abs(b.targetMidi - prev->targetMidi) <= 7.0f;
                 const int steps = std::clamp(std::max(static_cast<int>(b.contour.size() * 2), static_cast<int>(bw / 1.4f)), 24, 360);
 
                 for (int s = 0; s <= steps; ++s) {
@@ -4518,8 +4519,15 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                     if (!started || (s == 0 && !connected)) {
                         pitchCurve.startNewSubPath(px, py);
                         started = true;
+                    } else if (s == 0 && connected) {
+                        const float midX = 0.5f * (prevEndX + px);
+                        pitchCurve.cubicTo(midX, prevEndY, midX, py, px, py);
                     } else {
                         pitchCurve.lineTo(px, py);
+                    }
+                    if (s == steps) {
+                        prevEndX = px;
+                        prevEndY = py;
                     }
                 }
             }
@@ -5735,7 +5743,7 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
                 b.gainDb = 0.0f;
                 b.attackPct = 100.0f;
                 b.transitionMs = 18.0f;
-                b.transitionSmoothPct = 20.0f;
+                b.transitionSmoothPct = 0.0f;
                 b.vibEnabled = false;
                 b.customCurve.clear();
                 syncNotesToAudio();
@@ -6704,13 +6712,23 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     const int hitIdx = hitTestNoteAt(e.position, src->detectedNotes, plot, sr, edge);
     if (hitIdx >= 0) {
         pushUndo();
-        auto& b = src->detectedNotes[static_cast<size_t>(hitIdx)];
-        b.targetMidi = snapToScale
-            ? toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale)
-            : std::round(b.origMidi);
-        selectedNoteIndices.clear();
-        selectedNoteIndices.insert(hitIdx);
-        primarySelectedIndex = hitIdx;
+        const bool snapSelection = (selectedNoteIndices.count(hitIdx) > 0 && selectedNoteIndices.size() > 1);
+        if (snapSelection) {
+            // Ctrl+A / multi-select + double-click: center EVERY selected note on its exact nearest semitone (+0c)
+            for (int idx : selectedNoteIndices) {
+                if (idx >= 0 && static_cast<size_t>(idx) < src->detectedNotes.size()) {
+                    auto& nb = src->detectedNotes[static_cast<size_t>(idx)];
+                    nb.targetMidi = std::round(nb.targetMidi);
+                }
+            }
+        } else {
+            // Single note double-click: always snap strictly to nearest semitone center (never origMidi or scale)
+            auto& b = src->detectedNotes[static_cast<size_t>(hitIdx)];
+            b.targetMidi = std::round(b.targetMidi);
+            selectedNoteIndices.clear();
+            selectedNoteIndices.insert(hitIdx);
+            primarySelectedIndex = hitIdx;
+        }
         syncNotesToAudio();
         auditionNoteAt(hitIdx);
         repaint();

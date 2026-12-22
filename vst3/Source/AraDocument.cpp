@@ -374,7 +374,7 @@ bool ToneBlobARAAudioSource::readStateFromStream(juce::ARAInputStream& stream) {
         b.modulationPct = std::clamp(finiteOr(in.readFloat(), 100.0f), 0.0f, 250.0f);
         b.formantShift = std::clamp(finiteOr(in.readFloat(), 0.0f), -12.0f, 12.0f);
         b.gainDb = std::clamp(finiteOr(in.readFloat(), 0.0f), -18.0f, 12.0f);
-        b.transitionSmoothPct = std::clamp(finiteOr(in.readFloat(), 20.0f), 0.0f, 100.0f);
+        b.transitionSmoothPct = std::clamp(finiteOr(in.readFloat(), 0.0f), 0.0f, 100.0f);
         b.attackPct = std::clamp(finiteOr(in.readFloat(), 100.0f), 10.0f, 200.0f);
         b.transitionMs = std::clamp(finiteOr(in.readFloat(), 18.0f), 4.0f, 120.0f);
         b.isSibilant = in.readBool();
