@@ -1007,7 +1007,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addSeparator();
         m.addItem(35, "Keyboard Shortcuts...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.9 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.10 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Space (Solo OFF): Play/Stop with Cubase music", false);
         m.addItem(48, "Space (Solo ON): Solo vocal inside VST3", false);
@@ -1635,6 +1635,20 @@ void ToneBlobAudioProcessorEditor::mergeAdjacentNotes(int leftIdx) {
     } else {
         a.envPeaks = std::move(peaks);
     }
+    // Preserve & concatenate per-frame sibilant mask
+    if (!a.sibilantMask.empty() || !b.sibilantMask.empty()) {
+        std::vector<float> sm = a.sibilantMask.empty() ? std::vector<float>(std::max<size_t>(16, a.envPeaks.size() / 2), a.isSibilant ? 1.0f : 0.0f) : a.sibilantMask;
+        std::vector<float> smb = b.sibilantMask.empty() ? std::vector<float>(std::max<size_t>(16, b.envPeaks.size() / 2), b.isSibilant ? 1.0f : 0.0f) : b.sibilantMask;
+        sm.insert(sm.end(), smb.begin(), smb.end());
+        if (sm.size() > 72) {
+            std::vector<float> res(72);
+            for (size_t k = 0; k < 72; ++k) res[k] = sm[(k * sm.size()) / 72];
+            a.sibilantMask = std::move(res);
+        } else {
+            a.sibilantMask = std::move(sm);
+        }
+        a.sibilantGainDb = static_cast<float>((a.sibilantGainDb * durA + b.sibilantGainDb * durB) / totalDur);
+    }
     // Re-center each half's contour delta to the new weighted origMidi to prevent pitch step glitch at the seam
     std::vector<float> cont;
     cont.reserve(a.contour.size() + b.contour.size());
@@ -2164,6 +2178,7 @@ void ToneBlobAudioProcessorEditor::applyLevelMacro() {
         auto& b = src->detectedNotes[i];
         if (b.isSibilant) {
             b.gainDb = std::clamp(lvlSibilantDb, -18.0f, 12.0f);
+            b.sibilantGainDb = std::clamp(lvlSibilantDb, -18.0f, 12.0f);
             continue;
         }
         float noteAmp = avgAmp;
@@ -2174,6 +2189,9 @@ void ToneBlobAudioProcessorEditor::applyLevelMacro() {
         const float diffDb = 20.0f * std::log10(avgAmp / noteAmp);
         const float amt = diffDb > 0.0f ? qAmt : lAmt;
         b.gainDb = std::clamp(diffDb * amt, -14.0f, 12.0f);
+        if (!b.sibilantMask.empty()) {
+            b.sibilantGainDb = std::clamp(lvlSibilantDb, -18.0f, 12.0f);
+        }
     }
     syncNotesToAudio();
     repaint();
@@ -3629,7 +3647,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText("studio", rx - 83, 0, 37, my, juce::Justification::centredLeft);
         g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
         g.setFont(juce::Font(9.5f, juce::Font::plain));
-        g.drawText("v1.2.9", rx - 46, 0, 38, my, juce::Justification::centredRight);
+        g.drawText("v1.2.10", rx - 46, 0, 38, my, juce::Justification::centredRight);
     }
 
     // 2. Main Toolbar (42px)
@@ -4377,12 +4395,40 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                     const float dash[2] = { 5.0f, 3.0f };
                     g.drawDashedLine(juce::Line<float>(x1 + 2.0f, fy, x1 + bw - 2.0f, fy), dash, 2, 1.8f);
                 }
-                if (b.isSibilant || activeTool == ToolMode::Sibilant) {
-                    g.setColour(b.isSibilant
-                        ? (isClassic ? juce::Colour(0x6b373e4a) : juce::Colour(0x58dce2ec))
-                        : juce::Colour(0x24ffffff));
-                    for (float hx = x1 - maxHalfH; hx < x1 + bw + maxHalfH; hx += 6.0f) {
-                        g.drawLine(hx, cy + maxHalfH, hx + maxHalfH * 1.4f, cy - maxHalfH, 1.0f);
+                // Melodyne 5 vertical purple zebra stripes on sibilant/breath regions (both attached wings & standalone breaths)
+                const bool hasAnySibMask = !b.sibilantMask.empty();
+                if (b.isSibilant || hasAnySibMask) {
+                    const float sibScale = std::clamp(0.45f + (b.sibilantGainDb + 12.0f) / 24.0f, 0.25f, 1.0f);
+                    const juce::Colour washCol = isClassic
+                        ? juce::Colour(0x28782296).withMultipliedAlpha(sibScale)
+                        : juce::Colour(0x249c6bff).withMultipliedAlpha(sibScale);
+                    const juce::Colour stripeCol = isClassic
+                        ? juce::Colour(0xcc7c229a).withMultipliedAlpha(sibScale)
+                        : juce::Colour(0xb8c09eff).withMultipliedAlpha(sibScale);
+                    const float stepPx = 4.5f;
+                    const float barW = 2.0f;
+                    if (b.isSibilant) {
+                        g.setColour(washCol);
+                        g.fillRect(x1, cy - maxHalfH, bw, maxHalfH * 2.0f);
+                        g.setColour(stripeCol);
+                        for (float sx = x1 + 1.0f; sx < x1 + bw; sx += stepPx) {
+                            g.fillRect(sx, cy - maxHalfH, barW, maxHalfH * 2.0f);
+                        }
+                    } else {
+                        for (float sx = x1; sx < x1 + bw; sx += stepPx) {
+                            const float tn = std::clamp((sx - x1) / std::max(1.0f, bw), 0.0f, 1.0f);
+                            if (toneblob::OfflinePitchEngine::sampleSibilantMask(b, tn) >= 0.5f) {
+                                g.setColour(washCol);
+                                g.fillRect(sx - 1.0f, cy - maxHalfH, stepPx, maxHalfH * 2.0f);
+                                g.setColour(stripeCol);
+                                g.fillRect(sx, cy - maxHalfH, barW, maxHalfH * 2.0f);
+                            }
+                        }
+                    }
+                } else if (activeTool == ToolMode::Sibilant) {
+                    g.setColour(juce::Colour(0x20ffffff));
+                    for (float sx = x1 + 2.0f; sx < x1 + bw; sx += 6.0f) {
+                        g.fillRect(sx, cy - maxHalfH, 1.5f, maxHalfH * 2.0f);
                     }
                 }
                 if (activeTool == ToolMode::Attack || std::abs(b.attackPct - 100.0f) >= 8.0f) {
@@ -4499,8 +4545,14 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                     && std::abs(b.targetMidi - prev->targetMidi) <= 7.0f;
                 const int steps = std::clamp(std::max(static_cast<int>(b.contour.size() * 2), static_cast<int>(bw / 1.4f)), 24, 360);
 
+                if (b.isSibilant) { started = false; continue; }
                 for (int s = 0; s <= steps; ++s) {
                     const float t = static_cast<float>(s) / static_cast<float>(steps);
+                    // Break crimson pitch curve inside striped sibilant/breath zones (Melodyne 5 signature!)
+                    if (toneblob::OfflinePitchEngine::sampleSibilantMask(b, t) >= 0.5f) {
+                        started = false;
+                        continue;
+                    }
                     const float px = x1 + t * bw;
                     float dispMidi;
                     if (isBypassed) {
@@ -4516,7 +4568,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                         dispMidi = toneblob::OfflinePitchEngine::evaluateDisplayedMidi(b, t, sr, prev, next);
                     }
                     const float py = midiToScreenY(dispMidi, plot);
-                    if (!started || (s == 0 && !connected)) {
+                    if (!started) {
                         pitchCurve.startNewSubPath(px, py);
                         started = true;
                     } else if (s == 0 && connected) {
@@ -4525,10 +4577,8 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                     } else {
                         pitchCurve.lineTo(px, py);
                     }
-                    if (s == steps) {
-                        prevEndX = px;
-                        prevEndY = py;
-                    }
+                    prevEndX = px;
+                    prevEndY = py;
                 }
             }
             if (!pitchCurve.isEmpty()) {
@@ -5817,7 +5867,8 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         } else if (activeTool == ToolMode::Modulation) { dragKind = DragKind::NoteMod; dragInitVal = b.modulationPct; }
         else if (activeTool == ToolMode::Drift) { dragKind = DragKind::NoteDrift; dragInitVal = b.driftPct; }
         else if (activeTool == ToolMode::Formant) { dragKind = DragKind::NoteFormant; dragInitVal = b.formantShift; }
-        else if (activeTool == ToolMode::Amplitude || activeTool == ToolMode::Sibilant) { dragKind = DragKind::NoteAmp; dragInitVal = b.gainDb; }
+        else if (activeTool == ToolMode::Amplitude) { dragKind = DragKind::NoteAmp; dragInitVal = b.gainDb; }
+        else if (activeTool == ToolMode::Sibilant) { dragKind = DragKind::NoteSibilant; dragInitVal = b.isSibilant ? b.gainDb : b.sibilantGainDb; }
         else if (activeTool == ToolMode::Attack) { dragKind = DragKind::NoteAttack; dragInitVal = b.attackPct; }
         else if (activeTool == ToolMode::Fade) { dragKind = DragKind::NoteFade; dragInitVal = b.transitionMs; }
         else if (activeTool == ToolMode::Timing) { dragKind = DragKind::NoteTiming; }
@@ -6193,6 +6244,11 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
     } else if (dragKind == DragKind::NoteAmp) {
         b.gainDb = std::clamp(dragInitVal + dy * 0.15f, -18.0f, 12.0f);
         dragTooltipText = juce::String(b.gainDb >= 0.0f ? "+" : "") + juce::String(b.gainDb, 1) + " dB";
+    } else if (dragKind == DragKind::NoteSibilant) {
+        const float nextDb = std::clamp(dragInitVal + dy * 0.15f, -18.0f, 12.0f);
+        if (b.isSibilant) b.gainDb = nextDb;
+        b.sibilantGainDb = nextDb;
+        dragTooltipText = "Sibilant " + juce::String(nextDb >= 0.0f ? "+" : "") + juce::String(nextDb, 1) + " dB";
     } else if (dragKind == DragKind::NoteAttack) {
         b.attackPct = std::clamp(dragInitVal + dy * 1.2f, 0.0f, 200.0f);
         dragTooltipText = "Attack " + juce::String(static_cast<int>(std::round(b.attackPct))) + "%";
@@ -6575,10 +6631,13 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
 
             const auto origPeaks = b.envPeaks;
             const auto origContour = b.contour;
+            const auto origSibMask = b.sibilantMask;
             const auto leftPeaks = sliceVec(origPeaks, 0.0f, frac, leftPeakN, 0.6f);
             const auto rightPeaks = sliceVec(origPeaks, frac, 1.0f, rightPeakN, 0.6f);
             auto leftCont = sliceVec(origContour, 0.0f, frac, leftContN, 0.0f);
             auto rightCont = sliceVec(origContour, frac, 1.0f, rightContN, 0.0f);
+            const auto leftSib = origSibMask.empty() ? std::vector<float>{} : sliceVec(origSibMask, 0.0f, frac, leftPeakN, b.isSibilant ? 1.0f : 0.0f);
+            const auto rightSib = origSibMask.empty() ? std::vector<float>{} : sliceVec(origSibMask, frac, 1.0f, rightPeakN, b.isSibilant ? 1.0f : 0.0f);
 
             auto meanOf = [](const std::vector<float>& v) -> float {
                 if (v.empty()) return 0.0f;
@@ -6616,6 +6675,7 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
             b.targetMidi += leftAvg;
             b.envPeaks = leftPeaks;
             b.contour = std::move(leftCont);
+            b.sibilantMask = leftSib;
             b.customCurve = sliceCurveHalf(origCurve, 0.0f, frac, leftAvg);
 
             right.startSample = splitSample;
@@ -6624,6 +6684,7 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
             right.targetMidi += rightAvg;
             right.envPeaks = rightPeaks;
             right.contour = std::move(rightCont);
+            right.sibilantMask = rightSib;
             right.customCurve = sliceCurveHalf(origCurve, frac, 1.0f, rightAvg);
 
             src->detectedNotes.insert(src->detectedNotes.begin() + hitIdx + 1, right);

@@ -95,6 +95,10 @@ export interface PitchNote {
   customCurve?: CustomCurveNode[];
   /** Flag for breathy/sibilant consonants */
   isSibilant: boolean;
+  /** Independent sibilant/breath gain trim in decibels (-18 to +12 dB) */
+  sibilantGainDb?: number;
+  /** Per-region normalized mask [0..1] across note duration (>= 0.5 = vertical purple striped sibilant/breath zone) */
+  sibilantMask?: number[];
   /** High-resolution normalized pitch & amplitude curve inside this blob */
   contour: PitchContourPoint[];
   /** Downsampled signed peak envelope for crisp waveform rendering inside blob */

@@ -345,6 +345,7 @@ private:
         NoteDrift,
         NoteFormant,
         NoteAmp,
+        NoteSibilant,
         NoteAttack,
         NoteFade,
         NoteTiming,

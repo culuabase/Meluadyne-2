@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -e
-VERSION="1.2.9"
+VERSION="1.2.10"
 PKG_DIR="MeLuadyne_v${VERSION}_ARA2_VST3_macOS_Universal"
 echo "=== Building MeLuadyne v${VERSION} (ARA2 VST3 for Cubase macOS) ==="
 cmake -B "build_v${VERSION}" -G Xcode -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"

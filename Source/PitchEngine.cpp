@@ -106,6 +106,18 @@ float OfflinePitchEngine::evaluateCustomCurve(const std::vector<CurveNode>& curv
     return curve.back().offset;
 }
 
+float OfflinePitchEngine::sampleSibilantMask(const NoteBlob& b, float tNorm) noexcept {
+    if (b.isSibilant) return 1.0f;
+    if (b.sibilantMask.empty()) return 0.0f;
+    if (b.sibilantMask.size() == 1) return std::clamp(b.sibilantMask[0], 0.0f, 1.0f);
+    const float ct = std::clamp(tNorm, 0.0f, 1.0f);
+    const float pos = ct * static_cast<float>(b.sibilantMask.size() - 1);
+    const size_t i0 = static_cast<size_t>(pos);
+    const size_t i1 = std::min(b.sibilantMask.size() - 1, i0 + 1);
+    const float frac = pos - static_cast<float>(i0);
+    return std::clamp(b.sibilantMask[i0] * (1.0f - frac) + b.sibilantMask[i1] * frac, 0.0f, 1.0f);
+}
+
 float OfflinePitchEngine::evaluateDisplayedMidi(const NoteBlob& b, float tNorm, double sampleRate,
                                                   const NoteBlob* prevNote, const NoteBlob* nextNote) noexcept {
     const float ct = std::clamp(tNorm, 0.0f, 1.0f);
@@ -257,6 +269,13 @@ void OfflinePitchEngine::evaluateClipCorrectionAt(const std::vector<NoteBlob>& n
         s = evaluateNoteShiftSemitones(blob, tNorm, sr, prev, next);
         f = blob.formantShift;
         float gainDb = blob.gainDb;
+        // Melodyne 5 Sibilant Balance: keep unvoiced sibilants/breaths unshifted & apply independent sibilant gain!
+        const float sibAmt = sampleSibilantMask(blob, tNorm);
+        if (sibAmt > 0.001f) {
+            s *= (1.0f - sibAmt);
+            f *= (1.0f - sibAmt);
+            gainDb += blob.sibilantGainDb * sibAmt;
+        }
         const float durSec = static_cast<float>(std::max<int64_t>(1, blob.endSample - blob.startSample)) / static_cast<float>(sr);
         const float tSec = tNorm * durSec;
         // Apply Attack Speed shaping over first 45ms when user adjusts Attack tool
@@ -468,6 +487,28 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         clean[static_cast<size_t>(i)] = y0;
     }
 
+    // 2-pole 2800 Hz Butterworth HPF strictly on analysis buffer for Melodyne 5 sibilant/breath detection
+    const float hfCutoff = std::min(2800.0f, static_cast<float>(sampleRate * 0.34));
+    const float hw0 = 2.0f * kPi * hfCutoff / static_cast<float>(sampleRate);
+    const float hcosW = std::cos(hw0);
+    const float hAlpha = std::sin(hw0) / (2.0f * 0.70710678f);
+    const float ha0 = 1.0f + hAlpha;
+    const float hb0 = ((1.0f + hcosW) * 0.5f) / ha0;
+    const float hb1 = -(1.0f + hcosW) / ha0;
+    const float hb2 = hb0;
+    const float ha1 = (-2.0f * hcosW) / ha0;
+    const float ha2 = (1.0f - hAlpha) / ha0;
+
+    std::vector<float> hf(static_cast<size_t>(numSamples));
+    float hx1 = 0.0f, hx2 = 0.0f, hy1 = 0.0f, hy2 = 0.0f;
+    for (int64_t i = 0; i < numSamples; ++i) {
+        const float x0 = hp[static_cast<size_t>(i)];
+        const float y0 = hb0 * x0 + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+        hx2 = hx1; hx1 = x0;
+        hy2 = hy1; hy1 = y0;
+        hf[static_cast<size_t>(i)] = y0;
+    }
+
     const int hop = std::max(64, static_cast<int>(sampleRate * 0.005)); // 5ms hop for crisp Melodyne micro-detail
     const int win = std::min(2400, std::max(1024, static_cast<int>(sampleRate * 0.040))); // 40ms covers >=2 periods down to 100Hz
     const int minLag = std::max(2, static_cast<int>(sampleRate / 1050.0));
@@ -484,8 +525,10 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         int64_t pos = 0;
         float midi = 0.0f;
         float clarity = 0.0f;
-        float rms = 0.0f;    // broadband HP-filtered RMS (for natural blob envelope)
-        float lpRms = 0.0f;  // band-limited vocal RMS (for quiet SNR gating)
+        float maxClarity = 0.0f; // deepest raw YIN clarity before Viterbi (for breath/sibilant classification)
+        float rms = 0.0f;        // broadband HP-filtered RMS (for natural blob envelope)
+        float lpRms = 0.0f;      // band-limited vocal RMS (for quiet SNR gating)
+        float hfRms = 0.0f;      // >=2.8kHz RMS (for sibilant/breath detection)
         float zcr = 0.0f;
         int candCount = 0;
         PitchCand cands[kMaxCand];
@@ -500,24 +543,29 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     for (int64_t pos = 0; pos + win < numSamples; pos += hop) {
         double sumSqHp = 0.0;
         double sumSqLp = 0.0;
+        double sumSqHf = 0.0;
         int zc = 0;
         float prev = hp[static_cast<size_t>(pos)];
         for (int i = 0; i < win; ++i) {
             const float sh = hp[static_cast<size_t>(pos + i)];
             const float sl = clean[static_cast<size_t>(pos + i)];
+            const float sf = hf[static_cast<size_t>(pos + i)];
             sumSqHp += static_cast<double>(sh) * static_cast<double>(sh);
             sumSqLp += static_cast<double>(sl) * static_cast<double>(sl);
+            sumSqHf += static_cast<double>(sf) * static_cast<double>(sf);
             if ((sh >= 0.0f && prev < 0.0f) || (sh < 0.0f && prev >= 0.0f)) zc++;
             prev = sh;
         }
         const float rms = static_cast<float>(std::sqrt(sumSqHp / static_cast<double>(win)));
         const float lpRms = static_cast<float>(std::sqrt(sumSqLp / static_cast<double>(win)));
+        const float hfRms = static_cast<float>(std::sqrt(sumSqHf / static_cast<double>(win)));
         if (rms > maxRms) maxRms = rms;
         if (lpRms > 0.00003f) activeRms.push_back(lpRms);
         Frame f;
         f.pos = pos;
         f.rms = rms;
         f.lpRms = lpRms;
+        f.hfRms = hfRms;
         f.zcr = static_cast<float>(zc) / static_cast<float>(win);
         frames.push_back(f);
     }
@@ -610,8 +658,11 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 f.candCount++;
             }
         }
-        if (f.candCount > 0 && f.cands[0].clarity >= 0.84f && f.rms >= maxRms * 0.04f) {
-            regSamples.push_back(f.cands[0].midi);
+        if (f.candCount > 0) {
+            f.maxClarity = f.cands[0].clarity;
+            if (f.cands[0].clarity >= 0.84f && f.rms >= maxRms * 0.04f) {
+                regSamples.push_back(f.cands[0].midi);
+            }
         }
     }
 
@@ -962,6 +1013,200 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     }
 
     blobs = std::move(cleaned);
+    std::sort(blobs.begin(), blobs.end(), [](const NoteBlob& a, const NoteBlob& b) {
+        return a.startSample < b.startSample;
+    });
+
+    // 8. Melodyne 5 Sibilant & Breath Detection:
+    //    - Classify every 5ms frame using >=2.8kHz HF/LF energy ratio, ZCR, and YIN clarity
+    //    - Attach contiguous leading (s/x/ch/t/h) & trailing sibilant wings right onto voiced note blobs
+    //    - Keep standalone breaths/hiss islands as hatched unvoiced blobs (isSibilant = true)
+    if (!frames.empty() && maxRms > 0.0001f) {
+        const float sibFloorRms = std::max(0.00022f, maxRms * 0.0085f);
+        const float breathFloorRms = std::max(0.00018f, maxRms * 0.0060f);
+
+        std::vector<uint8_t> sibRaw(nFrames, 0);
+        std::vector<uint8_t> voicedMask(nFrames, 0);
+        for (const auto& b : blobs) {
+            const size_t f0 = std::min(nFrames - 1, static_cast<size_t>(std::max<int64_t>(0, b.startSample) / hop));
+            const size_t f1 = std::min(nFrames, static_cast<size_t>(std::max<int64_t>(0, b.endSample) / hop) + 1);
+            for (size_t k = f0; k < f1; ++k) voicedMask[k] = 1;
+        }
+
+        for (size_t k = 0; k < nFrames; ++k) {
+            if (voicedMask[k]) continue;
+            const auto& f = frames[k];
+            const float hfToLp = f.hfRms / std::max(f.lpRms, 1e-6f);
+            const bool strongSib = (f.rms >= sibFloorRms)
+                && (hfToLp >= 0.68f || f.zcr >= 0.17f)
+                && (f.maxClarity < 0.72f);
+            const bool softBreath = (f.rms >= breathFloorRms)
+                && (f.hfRms >= f.rms * 0.22f)
+                && (f.zcr >= 0.11f)
+                && (f.maxClarity < 0.45f);
+            if (strongSib || softBreath) sibRaw[k] = 1;
+        }
+
+        // Morphological close (fill 1-2 frame gaps) + open (drop 1-frame flickers)
+        std::vector<uint8_t> sibFlag = sibRaw;
+        for (size_t k = 1; k + 1 < nFrames; ++k) {
+            if (!sibRaw[k] && !voicedMask[k] && sibRaw[k - 1] && sibRaw[k + 1]) sibFlag[k] = 1;
+        }
+        for (size_t k = 1; k + 1 < nFrames; ++k) {
+            if (sibFlag[k] && !sibFlag[k - 1] && !sibFlag[k + 1]) sibFlag[k] = 0;
+        }
+
+        // Mark internal sibilant mask per voiced note + claim contiguous leading/trailing sibilant wings
+        std::vector<uint8_t> claimed(nFrames, 0);
+        for (size_t k = 0; k < nFrames; ++k) {
+            if (voicedMask[k]) claimed[k] = 1;
+        }
+
+        struct Wing { size_t fStart = 0, fEnd = 0, vStart = 0, vEnd = 0; };
+        std::vector<Wing> wings(blobs.size());
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            const size_t v0 = std::min(nFrames - 1, static_cast<size_t>(std::max<int64_t>(0, blobs[i].startSample) / hop));
+            const size_t v1 = std::min(nFrames, std::max(v0 + 1, static_cast<size_t>(std::max<int64_t>(0, blobs[i].endSample) / hop)));
+            wings[i] = { v0, v1, v0, v1 };
+        }
+
+        // Walk outward left (<= 180ms) and right (<= 220ms), splitting shared gaps at midpoint
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            const size_t leftLimit = (i > 0) ? (wings[i - 1].vEnd + wings[i].vStart) / 2 : 0;
+            const size_t rightLimit = (i + 1 < blobs.size()) ? (wings[i].vEnd + wings[i + 1].vStart) / 2 : nFrames;
+
+            size_t e0 = wings[i].vStart;
+            int miss = 0;
+            int step = 0;
+            while (e0 > leftLimit && step < 36) {
+                const size_t cand = e0 - 1;
+                if (voicedMask[cand]) break;
+                if (sibFlag[cand]) { e0 = cand; miss = 0; }
+                else if (++miss > 2) break;
+                ++step;
+            }
+            size_t e1 = wings[i].vEnd;
+            miss = 0;
+            step = 0;
+            while (e1 < rightLimit && step < 44) {
+                if (voicedMask[e1]) break;
+                if (sibFlag[e1]) { ++e1; miss = 0; }
+                else if (++miss > 2) break;
+                ++step;
+            }
+            wings[i].fStart = e0;
+            wings[i].fEnd = e1;
+        }
+
+        // Rebuild envPeaks, contour (holding edge pitch inside sibilant wings), and sibilantMask
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            auto& b = blobs[i];
+            const auto& wg = wings[i];
+            const bool hasLead = (wg.vStart > wg.fStart + 1);
+            const bool hasTrail = (wg.fEnd > wg.vEnd + 1);
+            const size_t totalFrames = std::max<size_t>(1, wg.fEnd - wg.fStart);
+            const size_t maskLen = std::clamp<size_t>(totalFrames, 16, 72);
+            b.sibilantMask.assign(maskLen, 0.0f);
+
+            if (!hasLead && !hasTrail) {
+                continue;
+            }
+
+            // Mark attached frames claimed
+            for (size_t k = wg.fStart; k < wg.fEnd; ++k) claimed[k] = 1;
+
+            const int64_t newStart = hasLead ? std::max<int64_t>(0, frames[wg.fStart].pos) : b.startSample;
+            const int64_t newEnd = hasTrail ? std::min<int64_t>(numSamples, frames[std::min(nFrames - 1, wg.fEnd - 1)].pos + win / 2) : b.endSample;
+            const int64_t vStartSamp = b.startSample;
+            const int64_t vEndSamp = b.endSample;
+            const int64_t newSpan = std::max<int64_t>(1, newEnd - newStart);
+            const int64_t vSpan = std::max<int64_t>(1, vEndSamp - vStartSamp);
+
+            float maxPeakRms = 0.00008f;
+            for (size_t k = wg.fStart; k < wg.fEnd; ++k) maxPeakRms = std::max(maxPeakRms, frames[k].rms);
+
+            std::vector<float> rawEnv(maskLen, 0.35f);
+            for (size_t m = 0; m < maskLen; ++m) {
+                const float u = maskLen > 1 ? static_cast<float>(m) / static_cast<float>(maskLen - 1) : 0.0f;
+                const int64_t samp = newStart + static_cast<int64_t>(u * static_cast<float>(newSpan));
+                const size_t fk = std::min(nFrames - 1, static_cast<size_t>(std::max<int64_t>(0, samp) / hop));
+                rawEnv[m] = std::clamp(frames[fk].rms / maxPeakRms, 0.14f, 1.0f);
+                const bool inWing = (samp < vStartSamp) || (samp > vEndSamp);
+                b.sibilantMask[m] = inWing ? 1.0f : 0.0f;
+            }
+            b.envPeaks.resize(maskLen, 0.4f);
+            for (size_t m = 0; m < maskLen; ++m) {
+                const float e0 = rawEnv[m > 0 ? m - 1 : m];
+                const float e1 = rawEnv[m];
+                const float e2 = rawEnv[m + 1 < maskLen ? m + 1 : m];
+                b.envPeaks[m] = 0.22f * e0 + 0.56f * e1 + 0.22f * e2;
+            }
+
+            // Remap existing voiced contour so red line stays anchored to exact vowel timestamps
+            if (b.contour.size() >= 2) {
+                const auto oldCont = b.contour;
+                const size_t newContLen = std::clamp<size_t>(totalFrames, 16, 240);
+                b.contour.resize(newContLen, 0.0f);
+                for (size_t c = 0; c < newContLen; ++c) {
+                    const float u = newContLen > 1 ? static_cast<float>(c) / static_cast<float>(newContLen - 1) : 0.0f;
+                    const int64_t samp = newStart + static_cast<int64_t>(u * static_cast<float>(newSpan));
+                    const float vu = std::clamp(static_cast<float>(samp - vStartSamp) / static_cast<float>(vSpan), 0.0f, 1.0f);
+                    const float pos = vu * static_cast<float>(oldCont.size() - 1);
+                    const size_t i0 = static_cast<size_t>(pos);
+                    const size_t i1 = std::min(oldCont.size() - 1, i0 + 1);
+                    const float frac = pos - static_cast<float>(i0);
+                    b.contour[c] = oldCont[i0] * (1.0f - frac) + oldCont[i1] * frac;
+                }
+            }
+
+            b.startSample = newStart;
+            b.endSample = newEnd;
+            b.origStartSample = newStart;
+            b.origEndSample = newEnd;
+        }
+
+        // Emit standalone pure breath / sibilant islands (>= 50ms, <= 700ms) like Melodyne 5
+        size_t k = 0;
+        while (k < nFrames) {
+            if (!sibFlag[k] || claimed[k]) { ++k; continue; }
+            const size_t s0 = k;
+            float islandPeak = 0.0f;
+            while (k < nFrames && sibFlag[k] && !claimed[k]) {
+                islandPeak = std::max(islandPeak, frames[k].rms);
+                ++k;
+            }
+            const size_t len = k - s0;
+            if (len >= 10 && len <= 140 && islandPeak >= breathFloorRms * 1.25f) {
+                NoteBlob sb;
+                sb.startSample = std::max<int64_t>(0, frames[s0].pos);
+                sb.endSample = std::min<int64_t>(numSamples, frames[std::min(nFrames - 1, k - 1)].pos + win / 2);
+                sb.origStartSample = sb.startSample;
+                sb.origEndSample = sb.endSample;
+                sb.isSibilant = true;
+                sb.transitionSmoothPct = 0.0f;
+                // Place standalone breath/sibilant cleanly near the closest voiced note pitch lane
+                float laneMidi = hasRegister ? regMidi : 58.0f;
+                int64_t bestDist = static_cast<int64_t>(sampleRate * 30.0);
+                for (const auto& vb : blobs) {
+                    if (vb.isSibilant) continue;
+                    const int64_t d = std::min(std::abs(vb.startSample - sb.endSample), std::abs(sb.startSample - vb.endSample));
+                    if (d < bestDist) { bestDist = d; laneMidi = vb.origMidi; }
+                }
+                sb.origMidi = laneMidi;
+                sb.targetMidi = laneMidi;
+                const size_t eLen = std::clamp<size_t>(len, 16, 48);
+                sb.envPeaks.resize(eLen, 0.4f);
+                sb.sibilantMask.assign(eLen, 1.0f);
+                sb.contour.assign(16, 0.0f);
+                for (size_t m = 0; m < eLen; ++m) {
+                    const size_t idx = s0 + (m * (len - 1)) / std::max<size_t>(1, eLen - 1);
+                    sb.envPeaks[m] = std::clamp(frames[idx].rms / std::max(0.00008f, islandPeak), 0.16f, 0.92f);
+                }
+                blobs.push_back(std::move(sb));
+            }
+        }
+    }
+
     std::sort(blobs.begin(), blobs.end(), [](const NoteBlob& a, const NoteBlob& b) {
         return a.startSample < b.startSample;
     });

@@ -845,6 +845,26 @@ export default function App() {
         if (combined.length >= 2) mergedCustomCurve = combined;
       }
 
+      let mergedSibilantMask: number[] | undefined = undefined;
+      if ((left.sibilantMask && left.sibilantMask.length > 0) || (right.sibilantMask && right.sibilantMask.length > 0)) {
+        const lm =
+          left.sibilantMask && left.sibilantMask.length > 0
+            ? left.sibilantMask
+            : new Array(Math.max(16, Math.floor(left.waveformPeaks.length / 2))).fill(left.isSibilant ? 1 : 0);
+        const rm =
+          right.sibilantMask && right.sibilantMask.length > 0
+            ? right.sibilantMask
+            : new Array(Math.max(16, Math.floor(right.waveformPeaks.length / 2))).fill(right.isSibilant ? 1 : 0);
+        const rawMask = [...lm, ...rm];
+        const maxMask = 72;
+        mergedSibilantMask =
+          rawMask.length <= maxMask
+            ? rawMask
+            : Array.from({ length: maxMask }, (_, i) => rawMask[Math.min(rawMask.length - 1, Math.floor((i * rawMask.length) / maxMask))]);
+      }
+      const mergedSibGain =
+        (((left.sibilantGainDb ?? 0) * durL) + ((right.sibilantGainDb ?? 0) * durR)) / totalDur;
+
       const merged: PitchNote = {
         ...left,
         start: mergedStart,
@@ -856,6 +876,8 @@ export default function App() {
         waveformPeaks: resampledPeaks,
         contour: mergedContour,
         isSibilant: left.isSibilant && right.isSibilant,
+        sibilantGainDb: mergedSibGain,
+        sibilantMask: mergedSibilantMask,
         customCurve: mergedCustomCurve,
       };
 
@@ -935,7 +957,8 @@ export default function App() {
       const updated = notes.map((n) => {
         if (!targetAll && !selectedIds.has(n.id)) return n;
         if (n.isSibilant) {
-          return { ...n, gainDb: clamp(Math.round(sibilantDb * 10) / 10, -18, 12) };
+          const sibVal = clamp(Math.round(sibilantDb * 10) / 10, -18, 12);
+          return { ...n, gainDb: sibVal, sibilantGainDb: sibVal };
         }
         const rms = getNoteRms(n);
         if (rms <= 0.01 || avgAmp <= 0.01) return n;
@@ -950,7 +973,15 @@ export default function App() {
           nextGain = dbDiff * (loudCutPct / 100);
           if (loudCutPct > 0 && nextGain < -0.15) lowered++;
         }
-        return { ...n, gainDb: clamp(Math.round(nextGain * 10) / 10, -14, 12) };
+        const nextSibDb =
+          n.sibilantMask && n.sibilantMask.length > 0
+            ? clamp(Math.round(sibilantDb * 10) / 10, -18, 12)
+            : n.sibilantGainDb;
+        return {
+          ...n,
+          gainDb: clamp(Math.round(nextGain * 10) / 10, -14, 12),
+          sibilantGainDb: nextSibDb,
+        };
       });
       handleNotesChange(updated, true, 'Leveling Macro (Nâng nhỏ / Hạ lớn)');
       showNotice(`Cân đều: nâng ${boosted} nốt nhỏ (${softBoostPct}%) · hạ ${lowered} nốt lớn (${loudCutPct}%)`);
@@ -1172,6 +1203,26 @@ export default function App() {
         if (combined.length >= 2) mergedCustomCurve = combined;
       }
 
+      let mergedSibilantMask: number[] | undefined = undefined;
+      if ((left.sibilantMask && left.sibilantMask.length > 0) || (right.sibilantMask && right.sibilantMask.length > 0)) {
+        const lm =
+          left.sibilantMask && left.sibilantMask.length > 0
+            ? left.sibilantMask
+            : new Array(Math.max(16, Math.floor(left.waveformPeaks.length / 2))).fill(left.isSibilant ? 1 : 0);
+        const rm =
+          right.sibilantMask && right.sibilantMask.length > 0
+            ? right.sibilantMask
+            : new Array(Math.max(16, Math.floor(right.waveformPeaks.length / 2))).fill(right.isSibilant ? 1 : 0);
+        const rawMask = [...lm, ...rm];
+        const maxMask = 72;
+        mergedSibilantMask =
+          rawMask.length <= maxMask
+            ? rawMask
+            : Array.from({ length: maxMask }, (_, k) => rawMask[Math.min(rawMask.length - 1, Math.floor((k * rawMask.length) / maxMask))]);
+      }
+      const mergedSibGain =
+        (((left.sibilantGainDb ?? 0) * durL) + ((right.sibilantGainDb ?? 0) * durR)) / totalDur;
+
       const merged: PitchNote = {
         ...left,
         start: Math.min(left.start, right.start),
@@ -1183,6 +1234,8 @@ export default function App() {
         waveformPeaks: resampledPeaks,
         contour: mergedContour,
         isSibilant: left.isSibilant && right.isSibilant,
+        sibilantGainDb: mergedSibGain,
+        sibilantMask: mergedSibilantMask,
         customCurve: mergedCustomCurve,
       };
       working.splice(i, 2, merged);

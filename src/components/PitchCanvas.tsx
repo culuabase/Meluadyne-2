@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   evaluateCustomCurveOffset,
   evaluateDisplayedMidi,
+  sampleSibilantMask,
   simplifyFreehandCurveToNodes,
 } from '../audio/renderer';
 import { CanvasTheme, CustomCurveNode, PitchNote, ScaleType, TimeGrid, ToolMode } from '../types/pitch';
@@ -1056,21 +1057,43 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         ctx.setLineDash([]);
       }
 
-      // Diagonal Melodyne 5 Sibilance Hatching for unvoiced breath/consonant blobs
-      if (note.isSibilant || tool === 'sibilant') {
+      // Melodyne 5 vertical purple zebra stripes on sibilant/breath regions (attached wings & standalone breaths)
+      const hasAnySibMask = Boolean(note.sibilantMask && note.sibilantMask.length > 0);
+      if (note.isSibilant || hasAnySibMask) {
         ctx.save();
-        ctx.strokeStyle = note.isSibilant
-          ? isClassic
-            ? 'rgba(55, 62, 74, 0.42)'
-            : 'rgba(220, 226, 236, 0.35)'
-          : 'rgba(255, 255, 255, 0.14)';
-        ctx.lineWidth = 1;
-        const step = 6;
-        for (let hx = x - maxHalfH; hx < x + bw + maxHalfH; hx += step) {
-          ctx.beginPath();
-          ctx.moveTo(hx, cy + maxHalfH);
-          ctx.lineTo(hx + maxHalfH * 1.4, cy - maxHalfH);
-          ctx.stroke();
+        const sibScale = clamp(0.45 + ((note.sibilantGainDb ?? 0) + 12) / 24, 0.25, 1.0);
+        const washCol = isClassic
+          ? `rgba(120, 34, 150, ${(0.16 * sibScale).toFixed(3)})`
+          : `rgba(156, 107, 255, ${(0.14 * sibScale).toFixed(3)})`;
+        const stripeCol = isClassic
+          ? `rgba(124, 34, 154, ${(0.80 * sibScale).toFixed(3)})`
+          : `rgba(192, 158, 255, ${(0.72 * sibScale).toFixed(3)})`;
+        const stepPx = 4.5;
+        const barW = 2.0;
+        if (note.isSibilant) {
+          ctx.fillStyle = washCol;
+          ctx.fillRect(x, cy - maxHalfH, bw, maxHalfH * 2);
+          ctx.fillStyle = stripeCol;
+          for (let sx = x + 1; sx < x + bw; sx += stepPx) {
+            ctx.fillRect(sx, cy - maxHalfH, barW, maxHalfH * 2);
+          }
+        } else {
+          for (let sx = x; sx < x + bw; sx += stepPx) {
+            const tn = clamp((sx - x) / Math.max(1, bw), 0, 1);
+            if (sampleSibilantMask(note, tn) >= 0.5) {
+              ctx.fillStyle = washCol;
+              ctx.fillRect(sx - 1, cy - maxHalfH, stepPx, maxHalfH * 2);
+              ctx.fillStyle = stripeCol;
+              ctx.fillRect(sx, cy - maxHalfH, barW, maxHalfH * 2);
+            }
+          }
+        }
+        ctx.restore();
+      } else if (tool === 'sibilant') {
+        ctx.save();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.13)';
+        for (let sx = x + 2; sx < x + bw; sx += 6) {
+          ctx.fillRect(sx, cy - maxHalfH, 1.5, maxHalfH * 2);
         }
         ctx.restore();
       }
@@ -1233,8 +1256,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
           const connected = prev && note.start - prev.end >= -0.02 && note.start - prev.end <= 0.1 && Math.abs(note.targetMidi - prev.targetMidi) <= 7;
 
+          if (note.isSibilant) {
+            started = false;
+            continue;
+          }
           for (let i = 0; i <= samplesCount; i++) {
             const tNorm = i / samplesCount;
+            // Break crimson pitch curve inside striped sibilant/breath zones (Melodyne 5 signature!)
+            if (sampleSibilantMask(note, tNorm) >= 0.5) {
+              started = false;
+              continue;
+            }
             const px = x + tNorm * bw;
             const dispMidi = isBypassed
               ? evaluateDisplayedMidi(
@@ -1254,10 +1286,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             } else {
               ctx.lineTo(px, py);
             }
-            if (i === samplesCount) {
-              prevEndX = px;
-              prevEndY = py;
-            }
+            prevEndX = px;
+            prevEndY = py;
           }
         }
       };
@@ -2615,10 +2645,18 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           return { ...note, formantShift: Math.round(clamp(init.formantShift - dy / 14, -12, 12) * 10) / 10 };
         }
 
-        if (drag.kind === 'amplitude' || drag.kind === 'sibilant') {
-          if (drag.kind === 'sibilant' && !note.isSibilant) return note;
+        if (drag.kind === 'amplitude') {
           drag.hasMutated = true;
           return { ...note, gainDb: Math.round(clamp(init.gainDb - dy / 10, -18, 12) * 10) / 10 };
+        }
+
+        if (drag.kind === 'sibilant') {
+          drag.hasMutated = true;
+          const baseDb = note.isSibilant ? init.gainDb : (init.sibilantGainDb ?? 0);
+          const nextDb = Math.round(clamp(baseDb - dy / 10, -18, 12) * 10) / 10;
+          return note.isSibilant
+            ? { ...note, gainDb: nextDb, sibilantGainDb: nextDb }
+            : { ...note, sibilantGainDb: nextDb };
         }
 
         if (drag.kind === 'attack') {
@@ -2674,8 +2712,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           setDragLabel({ x: x + 16, y: y - 20, text: `Drift ${p.driftPct}%` });
         } else if (drag.kind === 'formant') {
           setDragLabel({ x: x + 16, y: y - 20, text: `Formant ${p.formantShift >= 0 ? '+' : ''}${p.formantShift.toFixed(1)} st` });
-        } else if (drag.kind === 'amplitude' || drag.kind === 'sibilant') {
-          setDragLabel({ x: x + 16, y: y - 20, text: `${drag.kind === 'sibilant' ? 'Sibilant' : 'Gain'} ${formatDb(p.gainDb)}` });
+        } else if (drag.kind === 'amplitude') {
+          setDragLabel({ x: x + 16, y: y - 20, text: `Gain ${formatDb(p.gainDb)}` });
+        } else if (drag.kind === 'sibilant') {
+          const sibDb = p.isSibilant ? p.gainDb : (p.sibilantGainDb ?? 0);
+          setDragLabel({ x: x + 16, y: y - 20, text: `Sibilant ${formatDb(sibDb)}` });
         } else if (drag.kind === 'attack') {
           setDragLabel({ x: x + 16, y: y - 20, text: `Attack ${p.attackPct ?? 100}%` });
         } else if (drag.kind === 'fade') {

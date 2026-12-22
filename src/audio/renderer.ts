@@ -347,6 +347,23 @@ function evaluateBoundaryGlideSemitones(
 }
 
 /**
+ * Sample per-region sibilant/breath mask [0..1] at normalized position tNorm inside a note.
+ * Matches Melodyne 5's unvoiced sibilant/breath structure and VST3 sampleSibilantMask.
+ */
+export function sampleSibilantMask(note: PitchNote, tNorm: number): number {
+  if (note.isSibilant) return 1;
+  const mask = note.sibilantMask;
+  if (!mask || mask.length === 0) return 0;
+  if (mask.length === 1) return clamp(mask[0], 0, 1);
+  const ct = clamp(tNorm, 0, 1);
+  const pos = ct * (mask.length - 1);
+  const i0 = Math.floor(pos);
+  const i1 = Math.min(mask.length - 1, i0 + 1);
+  const frac = pos - i0;
+  return clamp(mask[i0] * (1 - frac) + mask[i1] * frac, 0, 1);
+}
+
+/**
  * Sample the edited pitch offset (in semitones) at normalized position t [0..1] inside a note.
  * Blends original drift (low-frequency slope), vibrato modulation, synthesized tail vibrato,
  * adjacent note pitch-transition glide, and Vovious-style custom drawn curve overrides.
@@ -930,7 +947,8 @@ export function renderEditedAudioBuffer(
 
           while (synPos < noteOutLen) {
             const tNorm = noteOutLen > 1 ? clamp(synPos / (noteOutLen - 1), 0, 1) : 0;
-            const rawShift = evaluateNotePitchOffset(note, tNorm, prevNote, nextNote);
+            const sibAmt = sampleSibilantMask(note, tNorm);
+            const rawShift = evaluateNotePitchOffset(note, tNorm, prevNote, nextNote) * (1 - sibAmt);
             // Smooth rapid frame-to-frame pitch jitter gently so shifts stay silky without stepping/stutter
             const semitoneShift = clamp(lastShift * 0.28 + rawShift * 0.72, -24, 24);
             lastShift = semitoneShift;
@@ -1041,8 +1059,13 @@ export function renderEditedAudioBuffer(
         attackGain = dbToLinear(atkDb);
       }
       const tNorm = noteOutLen > 1 ? i / (noteOutLen - 1) : 0;
+      const sibAmt = sampleSibilantMask(note, tNorm);
+      const sibGain =
+        sibAmt > 0.001 && Math.abs(note.sibilantGainDb ?? 0) > 0.01
+          ? dbToLinear((note.sibilantGainDb ?? 0) * sibAmt)
+          : 1;
       const vibAmp = !note.isSibilant && !hasCustomCurve ? evaluateVibratoAmpMod(note, tNorm) : 1;
-      out[outStartIdx + i] += localBuf[i] * linearGain * attackGain * env * vibAmp;
+      out[outStartIdx + i] += localBuf[i] * linearGain * sibGain * attackGain * env * vibAmp;
     }
   }
 

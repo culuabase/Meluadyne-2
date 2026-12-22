@@ -33,6 +33,7 @@ struct NoteBlob {
     float modulationPct = 100.0f;
     float formantShift = 0.0f;
     float gainDb = 0.0f;
+    float sibilantGainDb = 0.0f;   // Melodyne 5 Sibilant Balance gain offset [-18..+12 dB]
     float transitionSmoothPct = 0.0f;
     float attackPct = 100.0f;
     float transitionMs = 18.0f;
@@ -50,8 +51,9 @@ struct NoteBlob {
     // Vovious-style custom pitch curve nodes
     std::vector<CurveNode> customCurve;
 
-    std::vector<float> contour;   // Smoothed pitch delta (semitones) centered at 0
-    std::vector<float> envPeaks;  // Normalized amplitude envelope [0..1] for organic blob shape
+    std::vector<float> contour;       // Smoothed pitch delta (semitones) centered at 0
+    std::vector<float> envPeaks;      // Normalized amplitude envelope [0..1] for organic blob shape
+    std::vector<float> sibilantMask;  // [0..1] per-frame sibilant/breath probability (>=0.5 = hatched)
 };
 
 struct PitchParams {
@@ -80,6 +82,7 @@ public:
                                          float& outShift, float& outFormant, float& outGain) noexcept;
 
     // Evaluates edited pitch (absolute MIDI) & shift (semitones) at normalized note time t [0..1]
+    static float sampleSibilantMask(const NoteBlob& b, float tNorm) noexcept;
     static float evaluateTailVibrato(const NoteBlob& b, float tNorm, double sampleRate) noexcept;
     static float evaluateCustomCurve(const std::vector<CurveNode>& curve, float tNorm, bool& hit) noexcept;
     static float evaluateDisplayedMidi(const NoteBlob& b, float tNorm, double sampleRate,

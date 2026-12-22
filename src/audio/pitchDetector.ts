@@ -282,6 +282,23 @@ export function recomputeNoteSlice(
       if (sliced.length >= 2) customCurve = sliced;
     }
 
+    let sibilantMask: number[] | undefined = undefined;
+    if (sourceNote.sibilantMask && sourceNote.sibilantMask.length > 0) {
+      const srcM = sourceNote.sibilantMask;
+      const t0 = isLeft ? 0 : clampedRatio;
+      const t1 = isLeft ? clampedRatio : 1;
+      sibilantMask = new Array<number>(buckets);
+      for (let b = 0; b < buckets; b++) {
+        const u = buckets > 1 ? b / (buckets - 1) : 0;
+        const t = t0 + (t1 - t0) * u;
+        const fIdx = Math.max(0, Math.min(srcM.length - 1, t * (srcM.length - 1)));
+        const i0 = Math.floor(fIdx);
+        const i1 = Math.min(srcM.length - 1, i0 + 1);
+        const frac = fIdx - i0;
+        sibilantMask[b] = srcM[i0] * (1 - frac) + srcM[i1] * frac;
+      }
+    }
+
     return {
       ...sourceNote,
       id: `${sourceNote.id}_${isLeft ? 'a' : 'b'}_${Math.floor(Math.random() * 10000)}`,
@@ -293,6 +310,7 @@ export function recomputeNoteSlice(
       targetMidi: sourceNote.targetMidi + avgDelta,
       contour: normalizedContour,
       waveformPeaks,
+      sibilantMask,
       customCurve,
     };
   };
@@ -354,6 +372,28 @@ export function analyzeMonoSamples(
     clean[i] = y0;
   }
 
+  // Analysis-only 2-pole 2800 Hz Butterworth HPF for Melodyne 5 sibilant/breath detection
+  const hfCutoff = Math.min(2800, sampleRate * 0.42);
+  const wH = (2 * Math.PI * hfCutoff) / sampleRate;
+  const cosH = Math.cos(wH);
+  const alphaHP = Math.sin(wH) / (2 * 0.70710678);
+  const ha0 = 1 + alphaHP;
+  const hb0 = ((1 + cosH) * 0.5) / ha0;
+  const hb1 = -(1 + cosH) / ha0;
+  const hb2 = hb0;
+  const ha1 = (-2 * cosH) / ha0;
+  const ha2 = (1 - alphaHP) / ha0;
+
+  const hf = new Float32Array(nLen);
+  x1 = x2 = y1 = y2 = 0;
+  for (let i = 0; i < nLen; i++) {
+    const x0 = hp[i];
+    const y0 = hb0 * x0 + hb1 * x1 + hb2 * x2 - ha1 * y1 - ha2 * y2;
+    x2 = x1; x1 = x0;
+    y2 = y1; y1 = y0;
+    hf[i] = y0;
+  }
+
   const hopSize = Math.max(64, Math.round(sampleRate * 0.005));
   const windowSize = Math.min(2400, Math.max(1024, Math.round(sampleRate * 0.04)));
   const minLag = Math.max(2, Math.floor(sampleRate / 1050));
@@ -368,6 +408,8 @@ export function analyzeMonoSamples(
   }
   interface TrackFrame extends FramePitch {
     lpRms: number;
+    hfRms: number;
+    maxClarity: number;
     cands: Cand[];
   }
 
@@ -378,18 +420,22 @@ export function analyzeMonoSamples(
   for (let offset = 0; offset + windowSize < nLen; offset += hopSize) {
     let sumSqHp = 0;
     let sumSqLp = 0;
+    let sumSqHf = 0;
     let zcrCount = 0;
     let prev = hp[offset];
     for (let i = 0; i < windowSize; i++) {
       const sh = hp[offset + i];
       const sl = clean[offset + i];
+      const sf = hf[offset + i];
       sumSqHp += sh * sh;
       sumSqLp += sl * sl;
+      sumSqHf += sf * sf;
       if ((sh >= 0 && prev < 0) || (sh < 0 && prev >= 0)) zcrCount++;
       prev = sh;
     }
     const rms = Math.sqrt(sumSqHp / windowSize);
     const lpRms = Math.sqrt(sumSqLp / windowSize);
+    const hfRms = Math.sqrt(sumSqHf / windowSize);
     if (rms > maxRms) maxRms = rms;
     if (lpRms > 0.00003) activeRms.push(lpRms);
     frames.push({
@@ -398,6 +444,8 @@ export function analyzeMonoSamples(
       midi: 0,
       rms,
       lpRms,
+      hfRms,
+      maxClarity: 0,
       confidence: 0,
       zcr: zcrCount / windowSize,
       cands: [],
@@ -476,8 +524,11 @@ export function analyzeMonoSamples(
           f.cands.push({ midi: mins[k].midi, clarity: Math.max(0, Math.min(1, 1 - mins[k].val)) });
         }
       }
-      if (f.cands.length > 0 && f.cands[0].clarity >= 0.84 && f.rms >= maxRms * 0.04) {
-        regSamples.push(f.cands[0].midi);
+      if (f.cands.length > 0) {
+        f.maxClarity = f.cands[0].clarity;
+        if (f.cands[0].clarity >= 0.84 && f.rms >= maxRms * 0.04) {
+          regSamples.push(f.cands[0].midi);
+        }
       }
     }
     if (onProgress && (fi + 1) % progressStep === 0) {
@@ -825,6 +876,206 @@ export function analyzeMonoSamples(
   }
 
   notes.sort((a, b) => a.start - b.start);
+
+  // Melodyne 5 Sibilant & Breath Detection:
+  // - Classify every 5ms frame using >=2.8kHz HF/LF ratio, ZCR, and raw YIN clarity
+  // - Attach contiguous leading (s/x/ch/t/h) & trailing sibilant wings onto voiced note blobs
+  // - Emit unattached pure breath/hiss islands as standalone isSibilant = true blobs
+  if (frames.length > 0 && maxRms > 0.0001) {
+    const nFrames = frames.length;
+    const sibFloorRms = Math.max(0.00022, maxRms * 0.0085);
+    const breathFloorRms = Math.max(0.00018, maxRms * 0.006);
+
+    const sibRaw = new Uint8Array(nFrames);
+    const voicedMask = new Uint8Array(nFrames);
+    for (const n of notes) {
+      const f0 = Math.max(0, Math.min(nFrames - 1, Math.floor((n.start * sampleRate) / hopSize)));
+      const f1 = Math.max(f0 + 1, Math.min(nFrames, Math.floor((n.end * sampleRate) / hopSize) + 1));
+      for (let k = f0; k < f1; k++) voicedMask[k] = 1;
+    }
+
+    for (let k = 0; k < nFrames; k++) {
+      if (voicedMask[k]) continue;
+      const f = frames[k];
+      const hfToLp = f.hfRms / Math.max(f.lpRms, 1e-6);
+      const strongSib = f.rms >= sibFloorRms && (hfToLp >= 0.68 || f.zcr >= 0.17) && f.maxClarity < 0.72;
+      const softBreath = f.rms >= breathFloorRms && f.hfRms >= f.rms * 0.22 && f.zcr >= 0.11 && f.maxClarity < 0.45;
+      if (strongSib || softBreath) sibRaw[k] = 1;
+    }
+
+    // Morphological close (fill 1-frame gaps) + open (drop 1-frame blips)
+    const sibFlag = new Uint8Array(sibRaw);
+    for (let k = 1; k + 1 < nFrames; k++) {
+      if (!sibRaw[k] && !voicedMask[k] && sibRaw[k - 1] && sibRaw[k + 1]) sibFlag[k] = 1;
+    }
+    for (let k = 1; k + 1 < nFrames; k++) {
+      if (sibFlag[k] && !sibFlag[k - 1] && !sibFlag[k + 1]) sibFlag[k] = 0;
+    }
+
+    const claimed = new Uint8Array(voicedMask);
+    const wings = notes.map((n) => {
+      const vStart = Math.max(0, Math.min(nFrames - 1, Math.floor((n.start * sampleRate) / hopSize)));
+      const vEnd = Math.max(vStart + 1, Math.min(nFrames, Math.floor((n.end * sampleRate) / hopSize)));
+      return { fStart: vStart, fEnd: vEnd, vStart, vEnd };
+    });
+
+    for (let i = 0; i < notes.length; i++) {
+      const leftLimit = i > 0 ? Math.floor((wings[i - 1].vEnd + wings[i].vStart) / 2) : 0;
+      const rightLimit = i + 1 < notes.length ? Math.floor((wings[i].vEnd + wings[i + 1].vStart) / 2) : nFrames;
+
+      let e0 = wings[i].vStart;
+      let miss = 0;
+      let step = 0;
+      while (e0 > leftLimit && step < 36) {
+        const cand = e0 - 1;
+        if (voicedMask[cand]) break;
+        if (sibFlag[cand]) {
+          e0 = cand;
+          miss = 0;
+        } else if (++miss > 2) break;
+        step++;
+      }
+
+      let e1 = wings[i].vEnd;
+      miss = 0;
+      step = 0;
+      while (e1 < rightLimit && step < 44) {
+        if (voicedMask[e1]) break;
+        if (sibFlag[e1]) {
+          e1++;
+          miss = 0;
+        } else if (++miss > 2) break;
+        step++;
+      }
+      wings[i].fStart = e0;
+      wings[i].fEnd = e1;
+    }
+
+    const halfWinSec = windowSize * 0.5 / sampleRate;
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      const wg = wings[i];
+      const hasLead = wg.vStart > wg.fStart + 1;
+      const hasTrail = wg.fEnd > wg.vEnd + 1;
+      const totalWingFrames = Math.max(1, wg.fEnd - wg.fStart);
+      const maskLen = Math.max(16, Math.min(72, totalWingFrames));
+      n.sibilantMask = new Array<number>(maskLen).fill(0);
+
+      if (!hasLead && !hasTrail) continue;
+
+      for (let k = wg.fStart; k < wg.fEnd; k++) claimed[k] = 1;
+
+      const vStartSec = n.start;
+      const vEndSec = n.end;
+      const newStart = hasLead ? Math.max(0, frames[wg.fStart].time - halfWinSec) : n.start;
+      const newEnd = hasTrail ? Math.min(duration, frames[Math.min(nFrames - 1, wg.fEnd - 1)].time + halfWinSec) : n.end;
+      const newSpan = Math.max(0.001, newEnd - newStart);
+      const vSpan = Math.max(0.001, vEndSec - vStartSec);
+
+      let maxPeakRms = 0.00008;
+      for (let k = wg.fStart; k < wg.fEnd; k++) {
+        if (frames[k].rms > maxPeakRms) maxPeakRms = frames[k].rms;
+      }
+
+      const rawEnv = new Array<number>(maskLen).fill(0.35);
+      for (let m = 0; m < maskLen; m++) {
+        const u = maskLen > 1 ? m / (maskLen - 1) : 0;
+        const tSec = newStart + u * newSpan;
+        const fk = Math.max(0, Math.min(nFrames - 1, Math.floor((tSec * sampleRate) / hopSize)));
+        rawEnv[m] = Math.max(0.14, Math.min(1, frames[fk].rms / maxPeakRms));
+        n.sibilantMask[m] = tSec < vStartSec || tSec > vEndSec ? 1 : 0;
+      }
+      n.waveformPeaks = rawEnv.map((_, m) => {
+        const e0 = rawEnv[m > 0 ? m - 1 : m];
+        const e1 = rawEnv[m];
+        const e2 = rawEnv[m + 1 < maskLen ? m + 1 : m];
+        return 0.22 * e0 + 0.56 * e1 + 0.22 * e2;
+      });
+
+      if (n.contour.length >= 2) {
+        const oldCont = n.contour;
+        const newContLen = Math.max(16, Math.min(240, totalWingFrames));
+        const remapped: PitchContourPoint[] = [];
+        for (let c = 0; c < newContLen; c++) {
+          const u = newContLen > 1 ? c / (newContLen - 1) : 0;
+          const tSec = newStart + u * newSpan;
+          const vu = Math.max(0, Math.min(1, (tSec - vStartSec) / vSpan));
+          const pos = vu * (oldCont.length - 1);
+          const i0 = Math.floor(pos);
+          const i1 = Math.min(oldCont.length - 1, i0 + 1);
+          const frac = pos - i0;
+          remapped.push({
+            t: u,
+            origDelta: oldCont[i0].origDelta * (1 - frac) + oldCont[i1].origDelta * frac,
+            amp: oldCont[i0].amp * (1 - frac) + oldCont[i1].amp * frac,
+          });
+        }
+        n.contour = remapped;
+      }
+
+      n.start = newStart;
+      n.end = newEnd;
+      n.origStart = newStart;
+      n.origEnd = newEnd;
+    }
+
+    // Standalone pure breath / sibilant islands (>= 50ms, <= 700ms)
+    let k = 0;
+    let sibIdx = 1;
+    while (k < nFrames) {
+      if (!sibFlag[k] || claimed[k]) {
+        k++;
+        continue;
+      }
+      const s0 = k;
+      let islandPeak = 0;
+      while (k < nFrames && sibFlag[k] && !claimed[k]) {
+        if (frames[k].rms > islandPeak) islandPeak = frames[k].rms;
+        k++;
+      }
+      const len = k - s0;
+      if (len >= 10 && len <= 140 && islandPeak >= breathFloorRms * 1.25) {
+        const sbStart = Math.max(0, frames[s0].time - halfWinSec);
+        const sbEnd = Math.min(duration, frames[Math.min(nFrames - 1, k - 1)].time + halfWinSec);
+        let laneMidi = hasRegister ? regMidi : 58;
+        let bestDist = 30;
+        for (const vb of notes) {
+          if (vb.isSibilant) continue;
+          const d = Math.min(Math.abs(vb.start - sbEnd), Math.abs(sbStart - vb.end));
+          if (d < bestDist) {
+            bestDist = d;
+            laneMidi = vb.origMidi;
+          }
+        }
+        const eLen = Math.max(16, Math.min(48, len));
+        const sbPeaks = Array.from({ length: eLen }, (_, m) => {
+          const idx = s0 + Math.floor((m * (len - 1)) / Math.max(1, eLen - 1));
+          return Math.max(0.16, Math.min(0.92, frames[idx].rms / Math.max(0.00008, islandPeak)));
+        });
+        notes.push({
+          id: `sib_${sibIdx++}_${Math.round(sbStart * 1000)}`,
+          origStart: sbStart,
+          origEnd: sbEnd,
+          start: sbStart,
+          end: sbEnd,
+          origMidi: laneMidi,
+          targetMidi: laneMidi,
+          modulationPct: 100,
+          driftPct: 100,
+          formantShift: 0,
+          gainDb: 0,
+          sibilantGainDb: 0,
+          transitionMs: 18,
+          transitionSmoothPct: 0,
+          isSibilant: true,
+          sibilantMask: new Array<number>(eLen).fill(1),
+          contour: Array.from({ length: 16 }, (_, c) => ({ t: c / 15, origDelta: 0, amp: 0.5 })),
+          waveformPeaks: sbPeaks,
+        });
+      }
+    }
+    notes.sort((a, b) => a.start - b.start);
+  }
 
   // Stitch only genuinely connected syllables (<= 90ms) so quiet pauses stay clean
   for (let i = 0; i + 1 < notes.length; i++) {

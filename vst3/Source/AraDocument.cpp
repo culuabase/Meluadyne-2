@@ -2,7 +2,7 @@
 
 namespace {
 constexpr uint32_t kStreamMagic = 0x4D4C4432; // 'MLD2'
-constexpr uint32_t kStreamVersion = 1;
+constexpr uint32_t kStreamVersion = 2;
 } // namespace
 
 std::vector<ToneBlobARAAudioSource::VisibleRange> ToneBlobARAAudioSource::collectVisibleRanges(int64_t maxSamples) const {
@@ -336,6 +336,9 @@ void ToneBlobARAAudioSource::writeStateToStream(juce::ARAOutputStream& stream) c
             for (float c : b.contour) out.writeFloat(c);
             out.writeInt(static_cast<int>(b.envPeaks.size()));
             for (float e : b.envPeaks) out.writeFloat(e);
+            out.writeFloat(b.sibilantGainDb);
+            out.writeInt(static_cast<int>(b.sibilantMask.size()));
+            for (float sm : b.sibilantMask) out.writeFloat(sm);
         }
     }
     stream.writeInt64(static_cast<int64_t>(mb.getSize()));
@@ -352,7 +355,7 @@ bool ToneBlobARAAudioSource::readStateFromStream(juce::ARAInputStream& stream) {
     juce::MemoryInputStream in(mb, false);
     const uint32_t magic = static_cast<uint32_t>(in.readInt());
     const uint32_t ver = static_cast<uint32_t>(in.readInt());
-    if (magic != kStreamMagic || ver != kStreamVersion) return false;
+    if (magic != kStreamMagic || (ver != 1 && ver != kStreamVersion)) return false;
 
     const int count = in.readInt();
     if (count < 0 || count > 20000) return false;
@@ -405,9 +408,20 @@ bool ToneBlobARAAudioSource::readStateFromStream(juce::ARAInputStream& stream) {
             if (in.isExhausted()) { b.envPeaks.resize(static_cast<size_t>(k)); break; }
             b.envPeaks[static_cast<size_t>(k)] = std::clamp(finiteOr(in.readFloat(), 0.5f), 0.0f, 1.0f);
         }
-        if (!b.isSibilant) {
-            loaded.push_back(std::move(b));
+        if (ver >= 2 && !in.isExhausted()) {
+            b.sibilantGainDb = std::clamp(finiteOr(in.readFloat(), 0.0f), -18.0f, 12.0f);
+            if (!in.isExhausted()) {
+                const int sn = std::clamp(in.readInt(), 0, 512);
+                b.sibilantMask.resize(static_cast<size_t>(sn));
+                for (int k = 0; k < sn; ++k) {
+                    if (in.isExhausted()) { b.sibilantMask.resize(static_cast<size_t>(k)); break; }
+                    b.sibilantMask[static_cast<size_t>(k)] = std::clamp(finiteOr(in.readFloat(), 0.0f), 0.0f, 1.0f);
+                }
+            }
+        } else if (b.isSibilant && !b.envPeaks.empty()) {
+            b.sibilantMask.assign(b.envPeaks.size(), 1.0f);
         }
+        loaded.push_back(std::move(b));
     }
     detectedNotes = std::move(loaded);
     toneblob::OfflinePitchEngine::stitchConnectedNotes(detectedNotes, getSampleRate(), false);
