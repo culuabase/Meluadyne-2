@@ -106,8 +106,14 @@ interface DragState {
   anchorTime?: number;
   anchorMidi?: number;
   altDown?: boolean;
+  zoomAxisLock?: number;
   neighborSnapshots?: Map<string, PitchNote>;
 }
+
+const MIN_PX_PER_SEC = 20;
+const MAX_PX_PER_SEC = 2400;
+const MIN_PX_PER_SEMI = 10;
+const MAX_PX_PER_SEMI = 120;
 
 const COL_TUNING_WIDTH = 22;
 const COL_SCALE_WIDTH = 80;
@@ -283,11 +289,136 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     initPxSemi: number;
     centerTime: number;
     centerMidi: number;
+    axisLock: number;
   } | null>(null);
   const blobSliderDragRef = useRef<{
     startY: number;
     initScale: number;
   } | null>(null);
+
+  // Live zoom state & rAF log-space smooth zoom animator (prevents stale state jitter on rapid wheel/drag)
+  const zoomStateRef = useRef({ pxPerSecond, pxPerSemitone, scrollLeft, scrollTop });
+  zoomStateRef.current = { pxPerSecond, pxPerSemitone, scrollLeft, scrollTop };
+  const zoomAnimRef = useRef<{
+    rafId: number;
+    targetPxSec: number;
+    targetPxSemi: number;
+    targetScrollL: number;
+    targetScrollT: number;
+    anchorT: number;
+    anchorM: number;
+    anchorX: number;
+    anchorY: number;
+    hasAnchor: boolean;
+  } | null>(null);
+
+  const stopZoomAnim = useCallback(() => {
+    if (zoomAnimRef.current !== null) {
+      cancelAnimationFrame(zoomAnimRef.current.rafId);
+      zoomAnimRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopZoomAnim(), [stopZoomAnim]);
+
+  const applyZoomImmediate = useCallback(
+    (nextPxSec: number, nextPxSemi: number, nextScrollL: number, nextScrollT: number) => {
+      const clampedSec = clamp(nextPxSec, MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+      const clampedSemi = clamp(nextPxSemi, MIN_PX_PER_SEMI, MAX_PX_PER_SEMI);
+      const plotW = Math.max(1, viewport.width - KEYBOARD_WIDTH);
+      const plotH = Math.max(1, viewport.height - RULER_HEIGHT);
+      const maxSL = Math.max(0, Math.ceil((duration + 1.0) * clampedSec) - plotW);
+      const maxST = Math.max(0, NUM_SEMITONES * clampedSemi - plotH);
+      const clampedL = clamp(nextScrollL, 0, maxSL);
+      const clampedT = clamp(nextScrollT, 0, maxST);
+      zoomStateRef.current = {
+        pxPerSecond: clampedSec,
+        pxPerSemitone: clampedSemi,
+        scrollLeft: clampedL,
+        scrollTop: clampedT,
+      };
+      onZoomChange(clampedSec, clampedSemi);
+      setScrollLeft(clampedL);
+      setScrollTop(clampedT);
+    },
+    [duration, onZoomChange, viewport.height, viewport.width]
+  );
+
+  const animateZoomTo = useCallback(
+    (
+      targetPxSec: number,
+      targetPxSemi: number,
+      targetScrollL: number,
+      targetScrollT: number,
+      hasAnchor = false,
+      anchorT = 0,
+      anchorM = 60,
+      anchorX = KEYBOARD_WIDTH,
+      anchorY = RULER_HEIGHT
+    ) => {
+      const plotW = Math.max(1, viewport.width - KEYBOARD_WIDTH);
+      const plotH = Math.max(1, viewport.height - RULER_HEIGHT);
+      const tSec = clamp(targetPxSec, MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+      const tSemi = clamp(targetPxSemi, MIN_PX_PER_SEMI, MAX_PX_PER_SEMI);
+      const maxSL = Math.max(0, Math.ceil((duration + 1.0) * tSec) - plotW);
+      const maxST = Math.max(0, NUM_SEMITONES * tSemi - plotH);
+      const tSL = clamp(targetScrollL, 0, maxSL);
+      const tST = clamp(targetScrollT, 0, maxST);
+
+      const tick = () => {
+        const anim = zoomAnimRef.current;
+        if (!anim) return;
+        const cur = zoomStateRef.current;
+        const alpha = 0.28;
+        const nSec = Math.exp(Math.log(cur.pxPerSecond) + (Math.log(anim.targetPxSec) - Math.log(cur.pxPerSecond)) * alpha);
+        const nSemi = Math.exp(Math.log(cur.pxPerSemitone) + (Math.log(anim.targetPxSemi) - Math.log(cur.pxPerSemitone)) * alpha);
+        let nSL = cur.scrollLeft + (anim.targetScrollL - cur.scrollLeft) * alpha;
+        let nST = cur.scrollTop + (anim.targetScrollT - cur.scrollTop) * alpha;
+        if (anim.hasAnchor) {
+          nSL = anim.anchorT * nSec - (anim.anchorX - KEYBOARD_WIDTH);
+          nST = (MIDI_MAX - anim.anchorM + 0.5) * nSemi - (anim.anchorY - RULER_HEIGHT);
+        }
+        const done =
+          Math.abs(Math.log(nSec / anim.targetPxSec)) < 0.0025 &&
+          Math.abs(Math.log(nSemi / anim.targetPxSemi)) < 0.0025 &&
+          Math.abs(nSL - anim.targetScrollL) < 0.8 &&
+          Math.abs(nST - anim.targetScrollT) < 0.8;
+        if (done) {
+          applyZoomImmediate(anim.targetPxSec, anim.targetPxSemi, anim.targetScrollL, anim.targetScrollT);
+          zoomAnimRef.current = null;
+          return;
+        }
+        applyZoomImmediate(nSec, nSemi, nSL, nST);
+        anim.rafId = requestAnimationFrame(tick);
+      };
+
+      if (zoomAnimRef.current) {
+        zoomAnimRef.current.targetPxSec = tSec;
+        zoomAnimRef.current.targetPxSemi = tSemi;
+        zoomAnimRef.current.targetScrollL = tSL;
+        zoomAnimRef.current.targetScrollT = tST;
+        zoomAnimRef.current.hasAnchor = hasAnchor;
+        zoomAnimRef.current.anchorT = anchorT;
+        zoomAnimRef.current.anchorM = anchorM;
+        zoomAnimRef.current.anchorX = anchorX;
+        zoomAnimRef.current.anchorY = anchorY;
+      } else {
+        zoomAnimRef.current = {
+          rafId: requestAnimationFrame(tick),
+          targetPxSec: tSec,
+          targetPxSemi: tSemi,
+          targetScrollL: tSL,
+          targetScrollT: tST,
+          anchorT,
+          anchorM,
+          anchorX,
+          anchorY,
+          hasAnchor,
+        };
+      }
+    },
+    [applyZoomImmediate, duration, viewport.height, viewport.width]
+  );
 
   const isClassic = canvasTheme === 'classic';
 
@@ -1725,26 +1856,29 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
-      const anchorTime = Math.max(0, screenXToTime(x));
-      const anchorMidi = screenYToMidi(y);
+      stopZoomAnim();
+      const zs = zoomStateRef.current;
+      const anchorTime = Math.max(0, (x - KEYBOARD_WIDTH + zs.scrollLeft) / zs.pxPerSecond);
+      const anchorMidi = MIDI_MAX + 0.5 - (y - RULER_HEIGHT + zs.scrollTop) / zs.pxPerSemitone;
       dragRef.current = {
         kind: 'zoom-drag',
         startX: x,
         startY: y,
         pointerX: x,
         pointerY: y,
-        startScrollLeft: scrollLeft,
-        startScrollTop: scrollTop,
+        startScrollLeft: zs.scrollLeft,
+        startScrollTop: zs.scrollTop,
         initialNotes: new Map(),
         primaryId: null,
         fineMode: false,
         lastAuditionMidi: null,
         hasMutated: false,
-        startPxPerSec: pxPerSecond,
-        startPxPerSemi: pxPerSemitone,
+        startPxPerSec: zs.pxPerSecond,
+        startPxPerSemi: zs.pxPerSemitone,
         anchorTime,
         anchorMidi,
         altDown: e.altKey,
+        zoomAxisLock: 0,
       };
       return;
     }
@@ -2256,31 +2390,46 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     if (drag.kind === 'zoom-drag') {
-      const initSec = drag.startPxPerSec ?? pxPerSecond;
-      const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
+      const rawDx = dx;
+      const rawDy = -dy;
+      const absX = Math.abs(rawDx);
+      const absY = Math.abs(rawDy);
+      if (Math.hypot(rawDx, rawDy) < 5 && !drag.hasMutated) return;
+      drag.hasMutated = true;
+
+      if (!drag.zoomAxisLock && (absX >= 8 || absY >= 8)) {
+        if (absX > absY * 2.0) drag.zoomAxisLock = 1;
+        else if (absY > absX * 2.0) drag.zoomAxisLock = 2;
+      }
+      const strictLock = e.shiftKey;
+      const dead = 6;
+      const unlockOff = 28;
+      let effDx = 0;
+      let effDy = 0;
+      if (drag.zoomAxisLock === 1) {
+        effDx = absX > dead ? (rawDx > 0 ? absX - dead : -(absX - dead)) : 0;
+        if (!strictLock && absY > unlockOff) effDy = rawDy > 0 ? absY - unlockOff : -(absY - unlockOff);
+      } else if (drag.zoomAxisLock === 2) {
+        effDy = absY > dead ? (rawDy > 0 ? absY - dead : -(absY - dead)) : 0;
+        if (!strictLock && absX > unlockOff) effDx = rawDx > 0 ? absX - unlockOff : -(absX - unlockOff);
+      } else {
+        effDx = absX > dead ? (rawDx > 0 ? absX - dead : -(absX - dead)) : 0;
+        effDy = absY > dead ? (rawDy > 0 ? absY - dead : -(absY - dead)) : 0;
+      }
+
+      const fine = e.altKey ? 0.35 : 1.0;
+      const initSec = drag.startPxPerSec ?? zoomStateRef.current.pxPerSecond;
+      const initSemi = drag.startPxPerSemi ?? zoomStateRef.current.pxPerSemitone;
       const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
       const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
-      // Right drag zooms IN, left drag zooms OUT (matches Melodyne expectation)
-      const nextPxSec = clamp(initSec * Math.exp(dx * 0.008), 60, 700);
-      const nextPxSemi = clamp(initSemi * Math.exp(-dy * 0.008), 12, 56);
-      if (Math.hypot(dx, dy) >= 4) {
-        drag.hasMutated = true;
-        onZoomChange(nextPxSec, nextPxSemi);
-        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
-        const nextTotalH = NUM_SEMITONES * nextPxSemi;
-        const nextScrollL = clamp(
-          anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
-          0,
-          Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
-        );
-        const nextScrollT = clamp(
-          (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
-          0,
-          Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
-        );
-        setScrollLeft(nextScrollL);
-        setScrollTop(nextScrollT);
-      }
+      const nextPxSec = clamp(initSec * Math.exp(effDx * 0.0052 * fine), MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+      const nextPxSemi = clamp(initSemi * Math.exp(effDy * 0.0058 * fine), MIN_PX_PER_SEMI, MAX_PX_PER_SEMI);
+      applyZoomImmediate(
+        nextPxSec,
+        nextPxSemi,
+        anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
+        (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT)
+      );
       return;
     }
 
@@ -2664,29 +2813,25 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
     if (drag && drag.kind === 'zoom-drag') {
       if (!drag.hasMutated) {
-        const factor = drag.altDown ? 0.78 : 1.28;
-        const initSec = drag.startPxPerSec ?? pxPerSecond;
-        const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
+        const factorX = drag.altDown ? 0.68 : 1.47;
+        const factorY = drag.altDown ? 0.8 : 1.25;
+        const zs = zoomStateRef.current;
+        const initSec = drag.startPxPerSec ?? zs.pxPerSecond;
+        const initSemi = drag.startPxPerSemi ?? zs.pxPerSemitone;
         const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
         const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
-        const nextPxSec = clamp(initSec * factor, 60, 700);
-        const nextPxSemi = clamp(initSemi * (drag.altDown ? 0.9 : 1.1), 12, 56);
-        onZoomChange(nextPxSec, nextPxSemi);
-        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
-        const nextTotalH = NUM_SEMITONES * nextPxSemi;
-        setScrollLeft(
-          clamp(
-            anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
-            0,
-            Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
-          )
-        );
-        setScrollTop(
-          clamp(
-            (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
-            0,
-            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
-          )
+        const nextPxSec = clamp(initSec * factorX, MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+        const nextPxSemi = clamp(initSemi * factorY, MIN_PX_PER_SEMI, MAX_PX_PER_SEMI);
+        animateZoomTo(
+          nextPxSec,
+          nextPxSemi,
+          anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
+          (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
+          true,
+          anchorT,
+          anchorM,
+          drag.startX,
+          drag.startY
         );
       }
       setIsGrabbing(false);
@@ -2729,26 +2874,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
-    // Double-click in Zoom tool resets/fits view nicely
+    // Double-click in Zoom tool resets/fits view smoothly
     if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
       const fitPxSec =
         notes.length > 0
-          ? clamp((viewport.width - KEYBOARD_WIDTH - 40) / Math.max(2.0, duration), 80, 320)
+          ? clamp((viewport.width - KEYBOARD_WIDTH - 40) / Math.max(2.0, duration), 40, 320)
           : 210;
       const fitPxSemi = 24;
-      onZoomChange(fitPxSec, fitPxSemi);
-      setScrollLeft(0);
-      if (notes.length > 0) {
-        const avgMidi = notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length;
-        const nextTotalH = NUM_SEMITONES * fitPxSemi;
-        setScrollTop(
-          clamp(
-            (MIDI_MAX - avgMidi) * fitPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
-            0,
-            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
-          )
-        );
-      }
+      const avgMidi =
+        notes.length > 0 ? notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length : 60;
+      const fitST = (MIDI_MAX - avgMidi) * fitPxSemi - (viewport.height - RULER_HEIGHT) * 0.5;
+      animateZoomTo(fitPxSec, fitPxSemi, 0, fitST, false);
       return;
     }
 
@@ -2840,43 +2976,55 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     if (!canvas) return;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
+      if (Math.abs(e.deltaY) < 0.01) return;
       const rect = canvas.getBoundingClientRect();
       const mx = Math.max(KEYBOARD_WIDTH, e.clientX - rect.left);
       const my = Math.max(RULER_HEIGHT, e.clientY - rect.top);
-      const anchorT = Math.max(0, screenXToTime(mx));
-      const anchorM = screenYToMidi(my);
-      if (e.altKey) {
-        const nextPxSemi = clamp(pxPerSemitone * (e.deltaY < 0 ? 1.12 : 0.89), 12, 56);
-        onZoomChange(pxPerSecond, nextPxSemi);
-        const nextTotalH = NUM_SEMITONES * nextPxSemi;
-        setScrollTop(
-          clamp(
-            (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (my - RULER_HEIGHT),
-            0,
-            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
-          )
-        );
+      const unitScale = e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? 120 : 1;
+      const dyPx = e.deltaY * unitScale;
+      const isTrackpad = Math.abs(dyPx) < 40 && e.deltaMode === 0;
+      const zoomAmt = clamp(-dyPx * (isTrackpad ? 0.0085 : 0.0028), -0.45, 0.45);
+
+      const anim = zoomAnimRef.current;
+      const cur = zoomStateRef.current;
+      const baseSec = anim ? anim.targetPxSec : cur.pxPerSecond;
+      const baseSemi = anim ? anim.targetPxSemi : cur.pxPerSemitone;
+      const baseSL = anim ? anim.targetScrollL : cur.scrollLeft;
+      const baseST = anim ? anim.targetScrollT : cur.scrollTop;
+
+      const anchorT =
+        anim && anim.hasAnchor && Math.abs(anim.anchorX - mx) < 16
+          ? anim.anchorT
+          : Math.max(0, (mx - KEYBOARD_WIDTH + baseSL) / baseSec);
+      const anchorM =
+        anim && anim.hasAnchor && Math.abs(anim.anchorY - my) < 16
+          ? anim.anchorM
+          : MIDI_MAX + 0.5 - (my - RULER_HEIGHT + baseST) / baseSemi;
+
+      const nextPxSec = e.altKey ? baseSec : clamp(baseSec * Math.exp(zoomAmt), MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+      const nextPxSemi =
+        e.altKey || e.shiftKey
+          ? clamp(baseSemi * Math.exp(zoomAmt * (e.shiftKey ? 0.72 : 1)), MIN_PX_PER_SEMI, MAX_PX_PER_SEMI)
+          : baseSemi;
+      const nextSL = anchorT * nextPxSec - (mx - KEYBOARD_WIDTH);
+      const nextST = (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (my - RULER_HEIGHT);
+
+      if (isTrackpad) {
+        stopZoomAnim();
+        applyZoomImmediate(nextPxSec, nextPxSemi, nextSL, nextST);
       } else {
-        const nextPxSec = clamp(pxPerSecond * (e.deltaY < 0 ? 1.12 : 0.89), 60, 700);
-        onZoomChange(nextPxSec, pxPerSemitone);
-        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
-        setScrollLeft(
-          clamp(
-            anchorT * nextPxSec - (mx - KEYBOARD_WIDTH),
-            0,
-            Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
-          )
-        );
+        animateZoomTo(nextPxSec, nextPxSemi, nextSL, nextST, true, anchorT, anchorM, mx, my);
       }
       return;
     }
+    stopZoomAnim();
     if (e.shiftKey) {
       setScrollLeft((prev) => clamp(prev + e.deltaY, 0, Math.max(0, totalWidth - (viewport.width - KEYBOARD_WIDTH))));
     } else {
       setScrollLeft((prev) => clamp(prev + e.deltaX, 0, Math.max(0, totalWidth - (viewport.width - KEYBOARD_WIDTH))));
       setScrollTop((prev) => clamp(prev + e.deltaY, 0, Math.max(0, totalHeight - (viewport.height - RULER_HEIGHT))));
     }
-  }, [duration, onZoomChange, pxPerSecond, pxPerSemitone, screenXToTime, screenYToMidi, totalHeight, totalWidth, viewport.height, viewport.width]);
+  }, [animateZoomTo, applyZoomImmediate, stopZoomAnim, totalHeight, totalWidth, viewport.height, viewport.width]);
 
   const wheelHandlerRef = useRef(handleWheelNative);
   wheelHandlerRef.current = handleWheelNative;
@@ -3068,42 +3216,55 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           title="Zoom ngang/dọc (kéo để phóng to/thu nhỏ, nháy đúp để vừa khung)"
           onPointerDown={(e) => {
             e.stopPropagation();
+            stopZoomAnim();
             e.currentTarget.setPointerCapture(e.pointerId);
+            const zs = zoomStateRef.current;
             const midX = KEYBOARD_WIDTH + (viewport.width - KEYBOARD_WIDTH) * 0.5;
             const midY = RULER_HEIGHT + (viewport.height - RULER_HEIGHT) * 0.5;
             cornerDragRef.current = {
               startX: e.clientX,
               startY: e.clientY,
-              initPxSec: pxPerSecond,
-              initPxSemi: pxPerSemitone,
-              centerTime: Math.max(0, screenXToTime(midX)),
-              centerMidi: screenYToMidi(midY),
+              initPxSec: zs.pxPerSecond,
+              initPxSemi: zs.pxPerSemitone,
+              centerTime: Math.max(0, (midX - KEYBOARD_WIDTH + zs.scrollLeft) / zs.pxPerSecond),
+              centerMidi: MIDI_MAX + 0.5 - (midY - RULER_HEIGHT + zs.scrollTop) / zs.pxPerSemitone,
+              axisLock: 0,
             };
           }}
           onPointerMove={(e) => {
             const cd = cornerDragRef.current;
             if (!cd) return;
             e.stopPropagation();
-            const dx = e.clientX - cd.startX;
-            const dy = e.clientY - cd.startY;
-            const nextPxSec = clamp(cd.initPxSec * Math.exp(dx * 0.008), 60, 700);
-            const nextPxSemi = clamp(cd.initPxSemi * Math.exp(-dy * 0.008), 12, 56);
-            onZoomChange(nextPxSec, nextPxSemi);
-            const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
-            const nextTotalH = NUM_SEMITONES * nextPxSemi;
-            setScrollLeft(
-              clamp(
-                cd.centerTime * nextPxSec - (viewport.width - KEYBOARD_WIDTH) * 0.5,
-                0,
-                Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
-              )
-            );
-            setScrollTop(
-              clamp(
-                (MIDI_MAX - cd.centerMidi + 0.5) * nextPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
-                0,
-                Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
-              )
+            const rawDx = e.clientX - cd.startX;
+            const rawDy = cd.startY - e.clientY;
+            const absX = Math.abs(rawDx);
+            const absY = Math.abs(rawDy);
+            if (!cd.axisLock && (absX >= 8 || absY >= 8)) {
+              if (absX > absY * 2.0) cd.axisLock = 1;
+              else if (absY > absX * 2.0) cd.axisLock = 2;
+            }
+            const dead = 6;
+            const unlockOff = 28;
+            let effDx = 0;
+            let effDy = 0;
+            if (cd.axisLock === 1) {
+              effDx = absX > dead ? (rawDx > 0 ? absX - dead : -(absX - dead)) : 0;
+              if (!e.shiftKey && absY > unlockOff) effDy = rawDy > 0 ? absY - unlockOff : -(absY - unlockOff);
+            } else if (cd.axisLock === 2) {
+              effDy = absY > dead ? (rawDy > 0 ? absY - dead : -(absY - dead)) : 0;
+              if (!e.shiftKey && absX > unlockOff) effDx = rawDx > 0 ? absX - unlockOff : -(absX - unlockOff);
+            } else {
+              effDx = absX > dead ? (rawDx > 0 ? absX - dead : -(absX - dead)) : 0;
+              effDy = absY > dead ? (rawDy > 0 ? absY - dead : -(absY - dead)) : 0;
+            }
+            const fine = e.altKey ? 0.35 : 1.0;
+            const nextPxSec = clamp(cd.initPxSec * Math.exp(effDx * 0.0052 * fine), MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+            const nextPxSemi = clamp(cd.initPxSemi * Math.exp(effDy * 0.0058 * fine), MIN_PX_PER_SEMI, MAX_PX_PER_SEMI);
+            applyZoomImmediate(
+              nextPxSec,
+              nextPxSemi,
+              cd.centerTime * nextPxSec - (viewport.width - KEYBOARD_WIDTH) * 0.5,
+              (MIDI_MAX - cd.centerMidi + 0.5) * nextPxSemi - (viewport.height - RULER_HEIGHT) * 0.5
             );
           }}
           onPointerUp={(e) => {

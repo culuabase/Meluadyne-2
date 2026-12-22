@@ -98,7 +98,13 @@ private:
     void rebuildToolCursors();
     juce::MouseCursor getActiveToolCursor() const;
     void updateScrollBars() noexcept;
-    void fitViewToClip() noexcept;
+    void getTimeBounds(double& outMinSec, double& outMaxSec) const noexcept;
+    void setViewportImmediate(double startSec, double spanSec, float minMidi, float maxMidi) noexcept;
+    void animateViewportTo(double startSec, double spanSec, float minMidi, float maxMidi,
+                           bool hasAnchor = false, double anchorT = 0.0, double anchorFX = 0.5,
+                           float anchorM = 60.0f, float anchorFY = 0.5f) noexcept;
+    void applyZoomStepAround(double factorX, float factorY, float screenX, float screenY, bool animate) noexcept;
+    void fitViewToClip(bool animate = false) noexcept;
     void pushUndo();
     void undo();
     void redo();
@@ -375,6 +381,7 @@ private:
     float zoomAnchorMidi = 60.0f;
     bool zoomDidDrag = false;
     bool zoomAltDown = false;
+    int zoomAxisLock = 0; // 0 = both/unlocked, 1 = X only, 2 = Y only
     std::vector<toneblob::NoteBlob> dragInitNotes;
     struct WorldDrawPt {
         double timeSec = 0.0;
@@ -385,11 +392,23 @@ private:
     juce::String dragTooltipText;
     bool showDragTooltip = false;
 
-    // Viewport state
+    // Viewport state + Melodyne-grade log-space smooth zoom animation
+    static constexpr double kMinViewSpanSec = 0.25;
+    static constexpr float kMinViewSpanMidi = 3.0f;
     double viewStartSec = 0.0;
     double viewSpanSec = 6.5;
     float viewMinMidi = 46.0f;
     float viewMaxMidi = 72.0f;
+    bool zoomAnimActive = false;
+    double targetViewStartSec = 0.0;
+    double targetViewSpanSec = 6.5;
+    float targetViewMinMidi = 46.0f;
+    float targetViewMaxMidi = 72.0f;
+    bool zoomAnimHasAnchor = false;
+    double zoomAnimAnchorTime = 0.0;
+    double zoomAnimAnchorFracX = 0.5;
+    float zoomAnimAnchorMidi = 60.0f;
+    float zoomAnimAnchorFracY = 0.5f;
     float blobScale = 1.0f;
     bool autoFitted = false;
     bool pendingAnalyze = true;

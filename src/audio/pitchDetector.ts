@@ -310,34 +310,95 @@ export function analyzeMonoSamples(
   onProgress?: (pct: number) => void
 ): AudioAnalysisResult {
 
-  const hopSize = Math.round(sampleRate * 0.005); // 5ms hop for crisp Melodyne micro-detail
-  const windowSize = Math.min(2400, Math.max(1024, Math.round(sampleRate * 0.038)));
+  // 1. Pre-filtering strictly on analysis buffers (NEVER alters playback audio!):
+  //    60 Hz HPF removes DC/rumble; 1350 Hz 2-pole Butterworth LPF removes sibilance & upper harmonics causing +12st spikes.
+  const nLen = mono.length;
+  const hp = new Float32Array(nLen);
+  const hpR = Math.exp((-2 * Math.PI * 60) / sampleRate);
+  let prevIn = nLen > 0 ? mono[0] : 0;
+  let prevOut = 0;
+  for (let i = 0; i < nLen; i++) {
+    const x = Number.isFinite(mono[i]) ? mono[i] : 0;
+    const y = x - prevIn + hpR * prevOut;
+    prevIn = x;
+    prevOut = y;
+    hp[i] = y;
+  }
 
-  const frames: FramePitch[] = [];
+  const lpCutoff = Math.min(1350, sampleRate * 0.22);
+  const w0 = (2 * Math.PI * lpCutoff) / sampleRate;
+  const cosW = Math.cos(w0);
+  const alphaLP = Math.sin(w0) / (2 * 0.70710678);
+  const a0 = 1 + alphaLP;
+  const b0 = ((1 - cosW) * 0.5) / a0;
+  const b1 = (1 - cosW) / a0;
+  const b2 = b0;
+  const a1 = (-2 * cosW) / a0;
+  const a2 = (1 - alphaLP) / a0;
+
+  const clean = new Float32Array(nLen);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < nLen; i++) {
+    const x0 = hp[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = x0;
+    y2 = y1; y1 = y0;
+    clean[i] = y0;
+  }
+
+  const hopSize = Math.max(64, Math.round(sampleRate * 0.005));
+  const windowSize = Math.min(2400, Math.max(1024, Math.round(sampleRate * 0.04)));
+  const minLag = Math.max(2, Math.floor(sampleRate / 1050));
+  const maxLag = Math.min(Math.floor(windowSize / 2) - 1, Math.floor(sampleRate / 72));
+  const corrWin = Math.floor(windowSize / 2);
+  const stride = sampleRate > 64000 ? 4 : sampleRate > 32000 ? 2 : 1;
+  const MAX_CAND = 4;
+
+  interface Cand {
+    midi: number;
+    clarity: number;
+  }
+  interface TrackFrame extends FramePitch {
+    lpRms: number;
+    cands: Cand[];
+  }
+
+  const frames: TrackFrame[] = [];
   const activeRms: number[] = [];
   let maxRms = 0;
 
-  for (let offset = 0; offset + windowSize < mono.length; offset += hopSize) {
-    let sumSq = 0;
+  for (let offset = 0; offset + windowSize < nLen; offset += hopSize) {
+    let sumSqHp = 0;
+    let sumSqLp = 0;
     let zcrCount = 0;
-    let prev = mono[offset];
+    let prev = hp[offset];
     for (let i = 0; i < windowSize; i++) {
-      const s = mono[offset + i];
-      sumSq += s * s;
-      if ((s >= 0 && prev < 0) || (s < 0 && prev >= 0)) zcrCount++;
-      prev = s;
+      const sh = hp[offset + i];
+      const sl = clean[offset + i];
+      sumSqHp += sh * sh;
+      sumSqLp += sl * sl;
+      if ((sh >= 0 && prev < 0) || (sh < 0 && prev >= 0)) zcrCount++;
+      prev = sh;
     }
-    const rms = Math.sqrt(sumSq / windowSize);
+    const rms = Math.sqrt(sumSqHp / windowSize);
+    const lpRms = Math.sqrt(sumSqLp / windowSize);
     if (rms > maxRms) maxRms = rms;
-    if (rms > 0.00003) activeRms.push(rms);
+    if (lpRms > 0.00003) activeRms.push(lpRms);
     frames.push({
       time: (offset + windowSize * 0.5) / sampleRate,
       freq: 0,
       midi: 0,
       rms,
+      lpRms,
       confidence: 0,
       zcr: zcrCount / windowSize,
+      cands: [],
     });
+  }
+
+  if (frames.length === 0) {
+    if (onProgress) onProgress(100);
+    return { notes: [], duration, sampleRate, peaks: buildWaveformPeaks(mono, sampleRate, 0, duration, 480) };
   }
 
   const absMinRms = 0.00005;
@@ -347,94 +408,258 @@ export function analyzeMonoSamples(
     const floorEst = activeRms[Math.floor(activeRms.length * 0.1)];
     rmsThreshold = Math.max(absMinRms, Math.min(Math.max(absMinRms, maxRms * 0.0055), floorEst * 0.25));
   }
-  const hissGuardRms = Math.max(0.003, maxRms * 0.02);
-  const startRms = rmsThreshold * 0.7;
-  const sustainRms = rmsThreshold * 0.4;
+  const hissGuardRms = Math.max(0.003, maxRms * 0.025);
+  const startRms = rmsThreshold * 0.72;
+  const sustainRms = rmsThreshold * 0.42;
+
+  const cmndf = new Float32Array(maxLag + 2);
+  const winBuf = new Float32Array(windowSize);
+  const regSamples: number[] = [];
 
   const totalFrames = frames.length;
   const progressStep = Math.max(1, Math.floor(totalFrames / 20));
-  for (let i = 0; i < totalFrames; i++) {
-    const f = frames[i];
-    if (f.rms >= sustainRms && !(f.rms < hissGuardRms && f.zcr >= 0.24)) {
-      const offset = i * hopSize;
-      const res = detectYinPitch(mono, offset, windowSize, sampleRate, 72, 1050, 0.2);
-      if (res.freq >= 72 && res.freq <= 1050 && res.confidence > 0.54) {
-        const midi = freqToMidi(res.freq);
-        if (midi >= MIDI_MIN - 2 && midi <= MIDI_MAX + 2) {
-          f.freq = res.freq;
-          f.midi = midi;
-          f.confidence = res.confidence;
+  for (let fi = 0; fi < totalFrames; fi++) {
+    const f = frames[fi];
+    const gateRms = Math.max(f.lpRms, f.rms * 0.65);
+    if (gateRms >= sustainRms && !(f.rms < hissGuardRms && f.zcr >= 0.23) && f.lpRms >= 0.00003) {
+      const offset = fi * hopSize;
+      const invRms = 1 / Math.max(f.lpRms, 1e-7);
+      for (let i = 0; i < windowSize; i++) winBuf[i] = clean[offset + i] * invRms;
+
+      cmndf[0] = 1;
+      let runningSum = 0;
+      for (let tau = 1; tau <= maxLag; tau++) {
+        let sum = 0;
+        for (let i = 0; i < corrWin; i += stride) {
+          const d = winBuf[i] - winBuf[i + tau];
+          sum += d * d;
+        }
+        runningSum += sum;
+        cmndf[tau] = runningSum > 1e-12 ? (sum * tau) / runningSum : 1;
+      }
+
+      const maxDip = f.rms < hissGuardRms ? 0.36 : 0.4;
+      const mins: Array<{ midi: number; val: number }> = [];
+      for (let tau = minLag + 1; tau < maxLag; tau++) {
+        const v = cmndf[tau];
+        if (v < maxDip && v <= cmndf[tau - 1] && v <= cmndf[tau + 1]) {
+          let refined = tau;
+          const s0 = cmndf[tau - 1];
+          const s2 = cmndf[tau + 1];
+          const denom = 2 * (2 * v - s2 - s0);
+          if (Math.abs(denom) > 1e-6) {
+            refined += Math.max(-0.5, Math.min(0.5, (s2 - s0) / denom));
+          }
+          if (refined > 0) {
+            const hz = sampleRate / refined;
+            if (hz >= 72 && hz <= 1050) {
+              const midi = freqToMidi(hz);
+              if (midi >= MIDI_MIN - 2 && midi <= MIDI_MAX + 2) {
+                mins.push({ midi, val: v });
+              }
+            }
+          }
         }
       }
+
+      mins.sort((a, b) => a.val - b.val);
+      for (let k = 0; k < mins.length && f.cands.length < MAX_CAND; k++) {
+        if (!f.cands.some((c) => Math.abs(c.midi - mins[k].midi) < 0.45)) {
+          f.cands.push({ midi: mins[k].midi, clarity: Math.max(0, Math.min(1, 1 - mins[k].val)) });
+        }
+      }
+      if (f.cands.length > 0 && f.cands[0].clarity >= 0.84 && f.rms >= maxRms * 0.04) {
+        regSamples.push(f.cands[0].midi);
+      }
     }
-    if (onProgress && (i + 1) % progressStep === 0) {
-      onProgress(Math.min(95, Math.round(((i + 1) / totalFrames) * 95)));
+    if (onProgress && (fi + 1) % progressStep === 0) {
+      onProgress(Math.min(90, Math.round(((fi + 1) / totalFrames) * 90)));
     }
   }
 
-  // Median-smooth ONLY true octave flips & extreme single-frame glitches (never erase real scoops/overshoots!)
+  const hasRegister = regSamples.length >= 16;
+  const regMidi = hasRegister ? median(regSamples) : 56;
+
+  // Viterbi DP across frames for globally smooth, octave-consistent fundamental tracking
+  const K_STATES = MAX_CAND + 1;
+  const K_UNVOICED = MAX_CAND;
+  let dpPrev = new Float32Array(K_STATES);
+  let dpCurr = new Float32Array(K_STATES);
+  const backPtr = new Int8Array(totalFrames * K_STATES);
+  backPtr.fill(K_UNVOICED);
+
+  for (let i = 0; i < totalFrames; i++) {
+    const f = frames[i];
+    const unvoicedScore = f.rms < hissGuardRms ? 1.24 : 1.08;
+    if (i === 0 || (f.cands.length === 0 && frames[i - 1].cands.length === 0)) {
+      for (let s = 0; s < K_STATES; s++) {
+        if (s < f.cands.length) {
+          const rd = hasRegister ? Math.abs(f.cands[s].midi - regMidi) : 0;
+          dpCurr[s] = f.cands[s].clarity * 2.25 - (rd > 9 ? (rd - 9) * 0.055 : 0);
+        } else {
+          dpCurr[s] = s === K_UNVOICED ? unvoicedScore : -1e9;
+        }
+        backPtr[i * K_STATES + s] = K_UNVOICED;
+      }
+      const tmp = dpPrev; dpPrev = dpCurr; dpCurr = tmp;
+      continue;
+    }
+
+    const pf = frames[i - 1];
+    for (let s = 0; s < K_STATES; s++) {
+      let emit = -1e9;
+      if (s < f.cands.length) {
+        let regPen = 0;
+        if (hasRegister && f.cands[s].midi - regMidi > 8.5) regPen = (f.cands[s].midi - regMidi - 8.5) * 0.075;
+        else if (hasRegister && regMidi - f.cands[s].midi > 10) regPen = (regMidi - f.cands[s].midi - 10) * 0.05;
+        const lowBias =
+          s > 0 && f.cands[s].midi < f.cands[0].midi - 9 && f.cands[s].clarity >= f.cands[0].clarity - 0.14
+            ? 0.22
+            : 0;
+        emit = f.cands[s].clarity * 2.25 + lowBias - regPen;
+      } else if (s === K_UNVOICED) {
+        emit = unvoicedScore;
+      } else {
+        dpCurr[s] = -1e9;
+        backPtr[i * K_STATES + s] = K_UNVOICED;
+        continue;
+      }
+
+      let bestScore = -1e18;
+      let bestPrev = K_UNVOICED;
+      for (let p = 0; p < K_STATES; p++) {
+        if (p < K_UNVOICED && p >= pf.cands.length) continue;
+        let trans = 0;
+        if (p < K_UNVOICED && s < K_UNVOICED) {
+          const d = Math.abs(f.cands[s].midi - pf.cands[p].midi);
+          if (d <= 0.65) trans = 0;
+          else if (d <= 2.0) trans = 0.08 * (d - 0.65);
+          else if (d <= 7.0) trans = 0.11 + 0.12 * (d - 2.0);
+          else trans = 0.9 + 0.18 * (d - 7.0);
+        } else if (p !== s) {
+          trans = 0.26;
+        }
+        const candScore = dpPrev[p] - trans + emit;
+        if (candScore > bestScore) {
+          bestScore = candScore;
+          bestPrev = p;
+        }
+      }
+      dpCurr[s] = bestScore;
+      backPtr[i * K_STATES + s] = bestPrev;
+    }
+    const tmp = dpPrev; dpPrev = dpCurr; dpCurr = tmp;
+  }
+
+  let curState = K_UNVOICED;
+  let bestEndScore = -1e18;
+  for (let s = 0; s < K_STATES; s++) {
+    if (dpPrev[s] > bestEndScore) {
+      bestEndScore = dpPrev[s];
+      curState = s;
+    }
+  }
+  for (let i = totalFrames - 1; i >= 0; i--) {
+    const f = frames[i];
+    if (curState >= 0 && curState < f.cands.length) {
+      f.midi = f.cands[curState].midi;
+      f.confidence = f.cands[curState].clarity;
+      f.freq = 440 * Math.pow(2, (f.midi - 69) / 12);
+    } else {
+      f.midi = 0;
+      f.confidence = 0;
+      f.freq = 0;
+    }
+    curState = backPtr[i * K_STATES + Math.max(0, Math.min(K_STATES - 1, curState))];
+  }
+
+  // Pass 1: Wide ±6 octave-fold (12st/24st) + isolated jump repair
   const smoothedMidi = frames.map((f) => f.midi);
-  for (let i = 2; i < frames.length - 2; i++) {
+  for (let i = 0; i < totalFrames; i++) {
     if (frames[i].midi === 0) continue;
     const neighbors: number[] = [];
-    for (let k = -3; k <= 3; k++) {
+    for (let k = -6; k <= 6; k++) {
       if (k === 0) continue;
       const idx = i + k;
-      if (idx >= 0 && idx < frames.length && frames[idx].midi > 0) {
-        neighbors.push(frames[idx].midi);
-      }
+      if (idx >= 0 && idx < totalFrames && frames[idx].midi > 0) neighbors.push(frames[idx].midi);
     }
     if (neighbors.length >= 3) {
       const med = median(neighbors);
       const diff = frames[i].midi - med;
-      if (diff > 8.5 && Math.abs(diff - 12) < 2.6) {
-        smoothedMidi[i] = frames[i].midi - 12;
-      } else if (diff < -8.5 && Math.abs(diff + 12) < 2.6) {
-        smoothedMidi[i] = frames[i].midi + 12;
-      } else if (Math.abs(diff) > 6.5) {
-        smoothedMidi[i] = med;
-      }
+      if (diff > 20.5 && Math.abs(diff - 24) < 3.0) smoothedMidi[i] = frames[i].midi - 24;
+      else if (diff < -20.5 && Math.abs(diff + 24) < 3.0) smoothedMidi[i] = frames[i].midi + 24;
+      else if (diff > 8.5 && Math.abs(diff - 12) < 2.6) smoothedMidi[i] = frames[i].midi - 12;
+      else if (diff < -8.5 && Math.abs(diff + 12) < 2.6) smoothedMidi[i] = frames[i].midi + 12;
+      else if (Math.abs(diff) > 4.5) smoothedMidi[i] = med;
     }
   }
+  for (let i = 0; i < totalFrames; i++) frames[i].midi = smoothedMidi[i];
 
-  for (let i = 0; i < frames.length; i++) {
-    frames[i].midi = smoothedMidi[i];
+  // Pass 2: 5-tap outlier spike killer (preserves vibrato & smooth vocal scoops)
+  for (let i = 0; i < totalFrames; i++) {
+    if (frames[i].midi === 0) continue;
+    const neighbors: number[] = [];
+    for (let k = -2; k <= 2; k++) {
+      const idx = i + k;
+      if (idx >= 0 && idx < totalFrames && frames[idx].midi > 0) neighbors.push(frames[idx].midi);
+    }
+    if (neighbors.length >= 3) {
+      const med = median(neighbors);
+      if (Math.abs(frames[i].midi - med) > 1.6) smoothedMidi[i] = med;
+    }
   }
+  for (let i = 0; i < totalFrames; i++) frames[i].midi = smoothedMidi[i];
 
-  // Segment contiguous voiced frames into discrete Note Blobs
-  const rawSegments: FramePitch[][] = [];
-  let current: FramePitch[] = [];
+  // Segment contiguous voiced frames into discrete Note Blobs with edge spike trimming
+  const rawSegments: Array<{ seg: TrackFrame[]; avgClarity: number }> = [];
+  let current: TrackFrame[] = [];
   let gapFrames = 0;
   let jumpConfirm = 0;
 
   const commitSegment = () => {
-    if (current.length >= 4) {
-      rawSegments.push(current);
+    let segPeakRms = 0;
+    let claritySum = 0;
+    for (const f of current) {
+      if (f.rms > segPeakRms) segPeakRms = f.rms;
+      claritySum += f.confidence;
+    }
+    const avgClarity = current.length > 0 ? claritySum / current.length : 0;
+    const minSegFrames = segPeakRms < maxRms * 0.015 ? 7 : 5;
+    if (current.length >= minSegFrames && !(segPeakRms < maxRms * 0.025 && avgClarity < 0.56)) {
+      const b0 = Math.min(current.length - 1, Math.floor(current.length * 0.16));
+      const b1 = Math.max(b0 + 1, Math.floor(current.length * 0.86));
+      const bodyMed = median(current.slice(b0, b1).map((x) => x.midi));
+      let lo = 0;
+      let hi = current.length;
+      let t = 0;
+      while (t < 3 && hi - lo > minSegFrames && Math.abs(current[lo].midi - bodyMed) > 2.2) { lo++; t++; }
+      t = 0;
+      while (t < 3 && hi - lo > minSegFrames && Math.abs(current[hi - 1].midi - bodyMed) > 2.2) { hi--; t++; }
+      if (hi - lo >= minSegFrames) {
+        rawSegments.push({ seg: current.slice(lo, hi), avgClarity });
+      }
     }
     current = [];
     gapFrames = 0;
     jumpConfirm = 0;
   };
 
-  for (let i = 0; i < frames.length; i++) {
+  for (let i = 0; i < totalFrames; i++) {
     const f = frames[i];
     const activeFloor = current.length === 0 ? startRms : sustainRms;
-    if (f.midi > 0 && f.rms >= activeFloor) {
+    const gateRms = Math.max(f.lpRms, f.rms * 0.65);
+    if (f.midi > 0 && gateRms >= activeFloor) {
       if (current.length === 0) {
         current.push(f);
         gapFrames = 0;
         jumpConfirm = 0;
       } else {
-        // Compute recent median pitch to split sustained legato note jumps (preserve short vocal scoops/overshoots!)
         const tail = current.slice(-14).map((x) => x.midi);
         const recentPitch = median(tail);
-        const pitchJump = Math.abs(f.midi - recentPitch);
-
-        if (pitchJump > 0.92 && current.length >= 12) {
+        if (Math.abs(f.midi - recentPitch) > 0.92 && current.length >= 12) {
           jumpConfirm++;
           if (jumpConfirm >= 4) {
-            // Keep the last frames with the new note so the attack transition curve stays intact
-            const carry = current.splice(Math.max(0, current.length - 3));
+            const carry = Math.abs(current[current.length - 1].midi - f.midi) <= 2.5 ? [current[current.length - 1]] : [];
             commitSegment();
             current = [...carry, f];
             jumpConfirm = 0;
@@ -449,29 +674,22 @@ export function analyzeMonoSamples(
       }
     } else if (current.length > 0) {
       gapFrames++;
-      if (gapFrames > 16) {
-        commitSegment();
-      }
+      if (gapFrames > 18) commitSegment();
     }
   }
   commitSegment();
 
   // Convert raw segments into rich Melodyne PitchNote blobs
-  const notes: PitchNote[] = rawSegments.map((seg, idx) => {
-    // Use middle 70% to compute stable pitch center (ignoring attack scoop)
-    const trimStart = Math.min(seg.length - 1, Math.floor(seg.length * 0.12));
-    const trimEnd = Math.max(trimStart + 1, Math.floor(seg.length * 0.92));
+  const rawNotes: Array<{ note: PitchNote; avgClarity: number }> = rawSegments.map(({ seg, avgClarity }, idx) => {
+    const trimStart = Math.min(seg.length - 1, Math.floor(seg.length * 0.14));
+    const trimEnd = Math.max(trimStart + 1, Math.floor(seg.length * 0.88));
     const stableMidis = seg.slice(trimStart, trimEnd).map((s) => s.midi);
     const origMidi = median(stableMidis);
 
     const origStart = Math.max(0, seg[0].time - 0.015);
     const origEnd = Math.min(duration, seg[seg.length - 1].time + 0.02);
-    const avgZcr = seg.reduce((acc, s) => acc + s.zcr, 0) / seg.length;
-    const isSibilant = avgZcr > 0.18;
+    const maxSegRms = Math.max(0.00008, ...seg.map((s) => s.rms));
 
-    const maxSegRms = Math.max(0.001, ...seg.map((s) => s.rms));
-
-    // High-resolution unclipped pitch contour (up to 240 points per note, ±6st so scoops/overshoots escape the blob like Melodyne!)
     const contourStep = Math.max(1, Math.floor(seg.length / 240));
     const rawDeltas: number[] = [];
     const rawIndices: number[] = [];
@@ -484,12 +702,22 @@ export function analyzeMonoSamples(
       rawDeltas.push(Math.max(-6.0, Math.min(6.0, seg[seg.length - 1].midi - origMidi)));
     }
 
-    // Light single-pass 3-tap denoising (0.12 / 0.76 / 0.12) keeps ALL micro-vibrato & sharp peaks crisp!
+    // 5-tap outlier filter on contour before light 3-tap denoise
+    const medDeltas = rawDeltas.map((v, k) => {
+      const w: number[] = [];
+      for (let d = -2; d <= 2; d++) {
+        const j = k + d;
+        if (j >= 0 && j < rawDeltas.length) w.push(rawDeltas[j]);
+      }
+      const m5 = median(w);
+      return Math.abs(v - m5) > 1.5 ? m5 : v;
+    });
+
     const contour: PitchContourPoint[] = rawIndices.map((segIdx, k) => {
-      const p0 = rawDeltas[Math.max(0, k - 1)];
-      const p1 = rawDeltas[k];
-      const p2 = rawDeltas[Math.min(rawDeltas.length - 1, k + 1)];
-      const delta = p0 * 0.12 + p1 * 0.76 + p2 * 0.12;
+      const p0 = medDeltas[Math.max(0, k - 1)];
+      const p1 = medDeltas[k];
+      const p2 = medDeltas[Math.min(medDeltas.length - 1, k + 1)];
+      const delta = p0 * 0.14 + p1 * 0.72 + p2 * 0.14;
       const t = seg.length > 1 ? segIdx / (seg.length - 1) : 0;
       return {
         t,
@@ -500,34 +728,62 @@ export function analyzeMonoSamples(
 
     const buckets = Math.max(20, Math.min(72, Math.round((origEnd - origStart) * 70)));
     const waveformPeaks = buildWaveformPeaks(mono, sampleRate, origStart, origEnd, buckets);
-
-    // Normalize waveform peaks slightly so visual amplitude stays clear
     let notePeakMax = 0;
     for (const p of waveformPeaks) if (p > notePeakMax) notePeakMax = p;
     const normalizedPeaks =
-      notePeakMax > 0.001 ? waveformPeaks.map((p) => p / Math.max(notePeakMax, maxRms * 0.6)) : waveformPeaks;
+      notePeakMax > 0.0001 ? waveformPeaks.map((p) => p / Math.max(notePeakMax, maxRms * 0.6)) : waveformPeaks;
 
     return {
-      id: `note_${idx + 1}_${Math.round(origStart * 1000)}`,
-      origStart,
-      origEnd,
-      start: origStart,
-      end: origEnd,
-      origMidi,
-      targetMidi: origMidi, // Start unedited — user snaps/drags like Melodyne!
-      modulationPct: 100,
-      driftPct: 100,
-      formantShift: 0,
-      gainDb: 0,
-      transitionMs: 18,
-      transitionSmoothPct: 20,
-      isSibilant,
-      contour,
-      waveformPeaks: normalizedPeaks,
+      avgClarity,
+      note: {
+        id: `note_${idx + 1}_${Math.round(origStart * 1000)}`,
+        origStart,
+        origEnd,
+        start: origStart,
+        end: origEnd,
+        origMidi,
+        targetMidi: origMidi,
+        modulationPct: 100,
+        driftPct: 100,
+        formantShift: 0,
+        gainDb: 0,
+        transitionMs: 18,
+        transitionSmoothPct: 20,
+        isSibilant: false,
+        contour,
+        waveformPeaks: normalizedPeaks,
+      },
     };
   });
 
-  // Keep ONLY genuine voiced note blobs — never draw gray striped blobs over quiet/silent waveform tails!
+  // Post-segmentation octave-stub repair: fold/drop tiny bogus ±12st blobs between sustained vocal notes
+  const notes: PitchNote[] = [];
+  for (let i = 0; i < rawNotes.length; i++) {
+    const n = rawNotes[i].note;
+    const durSec = n.end - n.start;
+    const hasPrev = notes.length > 0 && n.start - notes[notes.length - 1].end < 0.14;
+    const hasNext = i + 1 < rawNotes.length && rawNotes[i + 1].note.start - n.end < 0.14;
+    if (durSec < 0.14 && (hasPrev || hasNext)) {
+      const refMidi =
+        hasPrev && hasNext
+          ? 0.5 * (notes[notes.length - 1].origMidi + rawNotes[i + 1].note.origMidi)
+          : hasPrev
+            ? notes[notes.length - 1].origMidi
+            : rawNotes[i + 1].note.origMidi;
+      const diff = n.origMidi - refMidi;
+      if (diff > 9.2 && Math.abs(diff - 12) < 2.8) {
+        n.origMidi -= 12;
+        n.targetMidi -= 12;
+      } else if (diff < -9.2 && Math.abs(diff + 12) < 2.8) {
+        n.origMidi += 12;
+        n.targetMidi += 12;
+      } else if (durSec < 0.065 && Math.abs(diff) > 7.5 && rawNotes[i].avgClarity < 0.78) {
+        continue;
+      }
+    }
+    notes.push(n);
+  }
+
   notes.sort((a, b) => a.start - b.start);
 
   // Stitch only genuinely connected syllables (<= 90ms) so quiet pauses stay clean

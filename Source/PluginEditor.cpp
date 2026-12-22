@@ -240,9 +240,15 @@ ToneBlobAudioProcessorEditor::ToneBlobAudioProcessorEditor(ToneBlobAudioProcesso
 
     undoBtn.onClick = [this] { undo(); };
     redoBtn.onClick = [this] { redo(); };
-    zoomOutBtn.onClick = [this] { viewSpanSec = std::clamp(viewSpanSec * 1.38, 1.2, 120.0); updateScrollBars(); repaint(); };
-    zoomInBtn.onClick  = [this] { viewSpanSec = std::clamp(viewSpanSec / 1.38, 1.2, 120.0); updateScrollBars(); repaint(); };
-    fitBtn.onClick     = [this] { fitViewToClip(); repaint(); };
+    zoomOutBtn.onClick = [this] {
+        const auto plot = getEditorPlotBounds();
+        applyZoomStepAround(1.38, 1.0f, plot.getCentreX(), plot.getCentreY(), true);
+    };
+    zoomInBtn.onClick  = [this] {
+        const auto plot = getEditorPlotBounds();
+        applyZoomStepAround(1.0 / 1.38, 1.0f, plot.getCentreX(), plot.getCentreY(), true);
+    };
+    fitBtn.onClick     = [this] { fitViewToClip(true); };
 
     keyBox.addItemList({"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}, 1);
     scaleBox.addItemList({"Chromatic","Major","Minor","Pent Maj","Pent Min","Harm Min","Dorian"}, 1);
@@ -265,7 +271,7 @@ ToneBlobAudioProcessorEditor::ToneBlobAudioProcessorEditor(ToneBlobAudioProcesso
     rebuildToolCursors();
     setMouseCursor(getActiveToolCursor());
     setSize(1120, 480);
-    startTimerHz(24);
+    startTimerHz(60);
 }
 
 ToneBlobAudioProcessorEditor::~ToneBlobAudioProcessorEditor() {
@@ -404,13 +410,13 @@ void ToneBlobAudioProcessorEditor::timerCallback() {
                     }
                     needsRepaint = true;
                 } else {
-                    // Host may not have granted sample access yet; retry cleanly in ~0.75s
-                    analyzeRetryCountdown = 18;
+                    // Host may not have granted sample access yet; retry cleanly in ~0.75s (at 60Hz)
+                    analyzeRetryCountdown = 45;
                 }
             }
         } else if (!autoFitted && src->isAnalyzed && !src->detectedNotes.empty()) {
             autoDetectKeyAndScale();
-            fitViewToClip();
+            fitViewToClip(false);
             autoFitted = true;
             needsRepaint = true;
         } else if (src->isAnalyzed && dragKind == DragKind::None && src->syncNotesToVisibleRanges()) {
@@ -427,12 +433,12 @@ void ToneBlobAudioProcessorEditor::timerCallback() {
             hoveredNoteIndex = -1;
             voviousNoteIndex = -1;
             hoveredVoviousHandle = VoviousHandle::None;
-            fitViewToClip();
+            fitViewToClip(false);
             needsRepaint = true;
         }
-        // Hold-to-audition (~125ms press delay at 24Hz = 3 ticks)
+        // Hold-to-audition (~133ms press delay at 60Hz = 8 ticks)
         if (holdAuditionPending) {
-            if (++holdAuditionTicks >= 3) {
+            if (++holdAuditionTicks >= 8) {
                 holdAuditionPending = false;
                 if (noteAuditionEnabled && holdAuditionNoteIdx >= 0
                     && static_cast<size_t>(holdAuditionNoteIdx) < src->detectedNotes.size()) {
@@ -476,6 +482,48 @@ void ToneBlobAudioProcessorEditor::timerCallback() {
             lastTimerHostPlaying = hostPlay;
             needsRepaint = true;
         }
+    }
+    // Melodyne-grade 60Hz log-space smooth zoom easing (constant perceptual zoom speed + locked anchor)
+    if (zoomAnimActive) {
+        double minSec = 0.0, maxSec = 10.0;
+        getTimeBounds(minSec, maxSec);
+        constexpr double kAlpha = 0.28;
+        constexpr float kAlphaF = 0.28f;
+
+        const double curSpan = std::max(kMinViewSpanSec, viewSpanSec);
+        const double tgtSpan = std::max(kMinViewSpanSec, targetViewSpanSec);
+        const double nextSpan = std::exp(std::log(curSpan) + (std::log(tgtSpan) - std::log(curSpan)) * kAlpha);
+
+        const float curVSpan = std::max(kMinViewSpanMidi, viewMaxMidi - viewMinMidi);
+        const float tgtVSpan = std::max(kMinViewSpanMidi, targetViewMaxMidi - targetViewMinMidi);
+        const float nextVSpan = std::exp(std::log(curVSpan) + (std::log(tgtVSpan) - std::log(curVSpan)) * kAlphaF);
+
+        double nextStart = viewStartSec + (targetViewStartSec - viewStartSec) * kAlpha;
+        float nextMinMidi = viewMinMidi + (targetViewMinMidi - viewMinMidi) * kAlphaF;
+        if (zoomAnimHasAnchor) {
+            nextStart = zoomAnimAnchorTime - zoomAnimAnchorFracX * nextSpan;
+            nextMinMidi = zoomAnimAnchorMidi - zoomAnimAnchorFracY * nextVSpan;
+        }
+        viewSpanSec = std::clamp(nextSpan, kMinViewSpanSec, std::max(kMinViewSpanSec, maxSec - minSec));
+        viewStartSec = std::clamp(nextStart, minSec, std::max(minSec, maxSec - viewSpanSec));
+        const float clampedVSpan = std::clamp(nextVSpan, kMinViewSpanMidi, kMaxMidiLimit - kMinMidiLimit);
+        viewMinMidi = std::clamp(nextMinMidi, kMinMidiLimit, kMaxMidiLimit - clampedVSpan);
+        viewMaxMidi = viewMinMidi + clampedVSpan;
+
+        const bool done = std::abs(std::log(viewSpanSec / tgtSpan)) < 0.0025
+                       && std::abs(viewStartSec - targetViewStartSec) < 0.0015
+                       && std::abs((viewMaxMidi - viewMinMidi) - tgtVSpan) < 0.015f
+                       && std::abs(viewMinMidi - targetViewMinMidi) < 0.015f;
+        if (done) {
+            viewSpanSec = targetViewSpanSec;
+            viewStartSec = targetViewStartSec;
+            viewMinMidi = targetViewMinMidi;
+            viewMaxMidi = targetViewMaxMidi;
+            zoomAnimActive = false;
+            zoomAnimHasAnchor = false;
+        }
+        updateScrollBars();
+        needsRepaint = true;
     }
     if (needsRepaint) repaint();
 }
@@ -668,57 +716,138 @@ juce::String ToneBlobAudioProcessorEditor::formatMidiLabel(float midi) const {
     return juce::String(kNoteNames[pc]) + juce::String(oct) + " " + sign + juce::String(cents) + juce::String::fromUTF8("\xc2\xa2");
 }
 
+void ToneBlobAudioProcessorEditor::getTimeBounds(double& outMinSec, double& outMaxSec) const noexcept {
+    outMinSec = 0.0;
+    outMaxSec = 10.0;
+    if (auto* src = getPrimaryARASource()) {
+        double vs = 0.0, ve = 0.0;
+        if (src->getVisibleTimeBounds(vs, ve) && ve > vs) {
+            outMinSec = std::max(0.0, vs - 0.5);
+            outMaxSec = std::max(outMinSec + 2.0, ve + 0.5);
+        } else {
+            const double sr = std::max(8000.0, src->getSampleRate());
+            outMaxSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
+        }
+    }
+}
+
+void ToneBlobAudioProcessorEditor::setViewportImmediate(double startSec, double spanSec, float minMidi, float maxMidi) noexcept {
+    zoomAnimActive = false;
+    zoomAnimHasAnchor = false;
+    double minSec = 0.0, maxSec = 10.0;
+    getTimeBounds(minSec, maxSec);
+    const double totalSec = std::max(kMinViewSpanSec, maxSec - minSec);
+    viewSpanSec = std::clamp(spanSec, kMinViewSpanSec, totalSec);
+    viewStartSec = std::clamp(startSec, minSec, std::max(minSec, maxSec - viewSpanSec));
+    const float vSpan = std::clamp(maxMidi - minMidi, kMinViewSpanMidi, kMaxMidiLimit - kMinMidiLimit);
+    viewMinMidi = std::clamp(minMidi, kMinMidiLimit, kMaxMidiLimit - vSpan);
+    viewMaxMidi = viewMinMidi + vSpan;
+    targetViewStartSec = viewStartSec;
+    targetViewSpanSec = viewSpanSec;
+    targetViewMinMidi = viewMinMidi;
+    targetViewMaxMidi = viewMaxMidi;
+    updateScrollBars();
+}
+
+void ToneBlobAudioProcessorEditor::animateViewportTo(double startSec, double spanSec, float minMidi, float maxMidi,
+                                                     bool hasAnchor, double anchorT, double anchorFX,
+                                                     float anchorM, float anchorFY) noexcept {
+    double minSec = 0.0, maxSec = 10.0;
+    getTimeBounds(minSec, maxSec);
+    const double totalSec = std::max(kMinViewSpanSec, maxSec - minSec);
+    targetViewSpanSec = std::clamp(spanSec, kMinViewSpanSec, totalSec);
+    targetViewStartSec = std::clamp(startSec, minSec, std::max(minSec, maxSec - targetViewSpanSec));
+    const float vSpan = std::clamp(maxMidi - minMidi, kMinViewSpanMidi, kMaxMidiLimit - kMinMidiLimit);
+    targetViewMinMidi = std::clamp(minMidi, kMinMidiLimit, kMaxMidiLimit - vSpan);
+    targetViewMaxMidi = targetViewMinMidi + vSpan;
+    zoomAnimHasAnchor = hasAnchor;
+    zoomAnimAnchorTime = anchorT;
+    zoomAnimAnchorFracX = anchorFX;
+    zoomAnimAnchorMidi = anchorM;
+    zoomAnimAnchorFracY = anchorFY;
+    zoomAnimActive = true;
+}
+
+void ToneBlobAudioProcessorEditor::applyZoomStepAround(double factorX, float factorY, float screenX, float screenY, bool animate) noexcept {
+    const auto plot = getEditorPlotBounds();
+    double minSec = 0.0, maxSec = 10.0;
+    getTimeBounds(minSec, maxSec);
+    const double totalSec = std::max(kMinViewSpanSec, maxSec - minSec);
+
+    const float clampedX = std::clamp(screenX, plot.getX(), plot.getRight());
+    const float clampedY = std::clamp(screenY, plot.getY(), plot.getBottom());
+    const double anchorFX = std::clamp(static_cast<double>(clampedX - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0);
+    const float anchorFY = std::clamp((plot.getBottom() - clampedY) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
+
+    const double baseStart = zoomAnimActive ? targetViewStartSec : viewStartSec;
+    const double baseSpan = zoomAnimActive ? targetViewSpanSec : viewSpanSec;
+    const float baseMinM = zoomAnimActive ? targetViewMinMidi : viewMinMidi;
+    const float baseMaxM = zoomAnimActive ? targetViewMaxMidi : viewMaxMidi;
+    const float baseVSpan = std::max(kMinViewSpanMidi, baseMaxM - baseMinM);
+
+    const double anchorT = zoomAnimActive && zoomAnimHasAnchor && std::abs(anchorFX - zoomAnimAnchorFracX) < 0.02
+        ? zoomAnimAnchorTime
+        : (baseStart + anchorFX * baseSpan);
+    const float anchorM = zoomAnimActive && zoomAnimHasAnchor && std::abs(anchorFY - zoomAnimAnchorFracY) < 0.02f
+        ? zoomAnimAnchorMidi
+        : (baseMinM + anchorFY * baseVSpan);
+
+    const double nextSpan = std::clamp(baseSpan * factorX, kMinViewSpanSec, totalSec);
+    const double nextStart = std::clamp(anchorT - anchorFX * nextSpan, minSec, std::max(minSec, maxSec - nextSpan));
+    const float nextVSpan = std::clamp(baseVSpan * factorY, kMinViewSpanMidi, kMaxMidiLimit - kMinMidiLimit);
+    const float nextMinM = std::clamp(anchorM - anchorFY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
+
+    if (animate) {
+        animateViewportTo(nextStart, nextSpan, nextMinM, nextMinM + nextVSpan, true, anchorT, anchorFX, anchorM, anchorFY);
+    } else {
+        setViewportImmediate(nextStart, nextSpan, nextMinM, nextMinM + nextVSpan);
+        repaint();
+    }
+}
+
 void ToneBlobAudioProcessorEditor::scrollBarMoved(juce::ScrollBar* bar, double newRangeStart) {
+    zoomAnimActive = false;
+    zoomAnimHasAnchor = false;
     if (bar == &hScrollBar) {
         viewStartSec = std::max(0.0, newRangeStart);
+        targetViewStartSec = viewStartSec;
     } else if (bar == &vScrollBar) {
         const float span = viewMaxMidi - viewMinMidi;
         const float newTop = kMaxMidiLimit - static_cast<float>(newRangeStart);
         viewMaxMidi = std::clamp(newTop, kMinMidiLimit + span, kMaxMidiLimit);
         viewMinMidi = viewMaxMidi - span;
+        targetViewMinMidi = viewMinMidi;
+        targetViewMaxMidi = viewMaxMidi;
     }
     repaint();
 }
 
 void ToneBlobAudioProcessorEditor::updateScrollBars() noexcept {
-    double minSec = 0.0;
-    double maxSec = 10.0;
-    if (auto* src = getPrimaryARASource()) {
-        double vs = 0.0, ve = 0.0;
-        if (src->getVisibleTimeBounds(vs, ve) && ve > vs) {
-            minSec = std::max(0.0, vs - 0.5);
-            maxSec = std::max(minSec + 2.0, ve + 0.5);
-        } else {
-            const double sr = std::max(8000.0, src->getSampleRate());
-            maxSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
-        }
-    }
-    const double totalSec = std::max(2.0, maxSec - minSec);
-    viewSpanSec = std::clamp(viewSpanSec, 1.2, totalSec);
+    double minSec = 0.0, maxSec = 10.0;
+    getTimeBounds(minSec, maxSec);
+    const double totalSec = std::max(kMinViewSpanSec, maxSec - minSec);
+    viewSpanSec = std::clamp(viewSpanSec, kMinViewSpanSec, totalSec);
     viewStartSec = std::clamp(viewStartSec, minSec, std::max(minSec, maxSec - viewSpanSec));
     hScrollBar.setRangeLimits(minSec, maxSec, juce::dontSendNotification);
     hScrollBar.setCurrentRange(viewStartSec, viewSpanSec, juce::dontSendNotification);
 
-    const float vSpan = std::clamp(viewMaxMidi - viewMinMidi, 8.0f, kMaxMidiLimit - kMinMidiLimit);
+    const float vSpan = std::clamp(viewMaxMidi - viewMinMidi, kMinViewSpanMidi, kMaxMidiLimit - kMinMidiLimit);
     viewMaxMidi = std::clamp(viewMaxMidi, kMinMidiLimit + vSpan, kMaxMidiLimit);
     viewMinMidi = viewMaxMidi - vSpan;
     vScrollBar.setRangeLimits(0.0, static_cast<double>(kMaxMidiLimit - kMinMidiLimit), juce::dontSendNotification);
     vScrollBar.setCurrentRange(static_cast<double>(kMaxMidiLimit - viewMaxMidi), static_cast<double>(vSpan), juce::dontSendNotification);
 }
 
-void ToneBlobAudioProcessorEditor::fitViewToClip() noexcept {
+void ToneBlobAudioProcessorEditor::fitViewToClip(bool animate) noexcept {
     auto* src = getPrimaryARASource();
     if (src == nullptr || src->detectedNotes.empty()) {
         updateScrollBars();
         return;
     }
     const double sr = std::max(8000.0, src->getSampleRate());
-    double vs = 0.0, ve = 0.0;
-    const bool hasVis = src->getVisibleTimeBounds(vs, ve) && ve > vs;
-    const double minSec = hasVis ? std::max(0.0, vs - 0.5) : 0.0;
-    const double maxSec = hasVis ? std::max(minSec + 2.0, ve + 0.5)
-                                 : std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
-    const double totalSec = std::max(2.0, maxSec - minSec);
+    double minSec = 0.0, maxSec = 10.0;
+    getTimeBounds(minSec, maxSec);
+    const double totalSec = std::max(kMinViewSpanSec, maxSec - minSec);
     const double firstSec = static_cast<double>(src->detectedNotes.front().startSample) / sr;
     const double lastSec = static_cast<double>(src->detectedNotes.back().endSample) / sr;
     float lo = 120.0f, hi = 0.0f;
@@ -726,17 +855,21 @@ void ToneBlobAudioProcessorEditor::fitViewToClip() noexcept {
         lo = std::min(lo, std::min(b.origMidi, b.targetMidi));
         hi = std::max(hi, std::max(b.origMidi, b.targetMidi));
     }
-    viewMinMidi = std::max(kMinMidiLimit, std::floor(lo - 2.5f));
-    viewMaxMidi = std::min(kMaxMidiLimit, std::ceil(hi + 2.5f));
-    if (viewMaxMidi - viewMinMidi < 12.0f) {
-        const float mid = 0.5f * (viewMinMidi + viewMaxMidi);
-        viewMinMidi = std::max(kMinMidiLimit, mid - 6.0f);
-        viewMaxMidi = std::min(kMaxMidiLimit, viewMinMidi + 12.0f);
+    float fitMinM = std::max(kMinMidiLimit, std::floor(lo - 2.5f));
+    float fitMaxM = std::min(kMaxMidiLimit, std::ceil(hi + 2.5f));
+    if (fitMaxM - fitMinM < 12.0f) {
+        const float mid = 0.5f * (fitMinM + fitMaxM);
+        fitMinM = std::max(kMinMidiLimit, mid - 6.0f);
+        fitMaxM = std::min(kMaxMidiLimit, fitMinM + 12.0f);
     }
     const double contentSpan = std::max(3.5, lastSec - firstSec + 0.8);
-    viewSpanSec = std::clamp(std::min(contentSpan, 8.5), 2.5, totalSec);
-    viewStartSec = std::clamp(firstSec - 0.25, minSec, std::max(minSec, maxSec - viewSpanSec));
-    updateScrollBars();
+    const double fitSpan = std::clamp(std::min(contentSpan, 12.0), 2.0, totalSec);
+    const double fitStart = std::clamp(firstSec - 0.25, minSec, std::max(minSec, maxSec - fitSpan));
+    if (animate) {
+        animateViewportTo(fitStart, fitSpan, fitMinM, fitMaxM, false);
+    } else {
+        setViewportImmediate(fitStart, fitSpan, fitMinM, fitMaxM);
+    }
 }
 
 void ToneBlobAudioProcessorEditor::pushUndo() {
@@ -908,7 +1041,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         };
 
         if (res == 1) { showTrackRail = !showTrackRail; saveSettings(); resized(); repaint(); }
-        else if (res == 2) { fitViewToClip(); repaint(); }
+        else if (res == 2) { fitViewToClip(true); }
         else if (res == 3 && src) {
             src->isAnalyzed = false;
             autoFitted = false;
@@ -5394,6 +5527,8 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
     // Bottom-right Corner 2-axis Zoom Grip (◄ | ▼ ►)
     if (getCornerZoomRect().contains(e.position)) {
         const auto plotC = getEditorPlotBounds();
+        zoomAnimActive = false;
+        zoomAnimHasAnchor = false;
         dragKind = DragKind::CornerZoom;
         dragStartX = e.position.x;
         dragStartY = e.position.y;
@@ -5404,6 +5539,7 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         dragInitViewMaxMidi = viewMaxMidi;
         zoomAnchorTime = std::max(0.0, screenXToTime(plotC.getCentreX(), plotC));
         zoomAnchorMidi = screenYToMidi(plotC.getCentreY(), plotC);
+        zoomAxisLock = 0;
         return;
     }
 
@@ -5421,6 +5557,8 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
 
     // Cubase-style middle-mouse drag panning from ANY active tool (shows closed grabbing-hand fist cursor)
     if (e.mods.isMiddleButtonDown() || activeTool == ToolMode::Pan) {
+        zoomAnimActive = false;
+        zoomAnimHasAnchor = false;
         dragKind = DragKind::Pan;
         dragInitViewStart = viewStartSec;
         dragInitViewMinMidi = viewMinMidi;
@@ -5429,6 +5567,8 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
     }
 
     if (activeTool == ToolMode::Zoom) {
+        zoomAnimActive = false;
+        zoomAnimHasAnchor = false;
         dragKind = DragKind::ZoomDrag;
         dragInitViewSpan = viewSpanSec;
         dragInitViewMinMidi = viewMinMidi;
@@ -5437,7 +5577,7 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         zoomAnchorMidi = screenYToMidi(e.position.y, plot);
         zoomDidDrag = false;
         zoomAltDown = e.mods.isAltDown();
-        repaint();
+        zoomAxisLock = 0;
         return;
     }
 
@@ -5719,21 +5859,44 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
     }
 
     if (dragKind == DragKind::ZoomDrag || dragKind == DragKind::CornerZoom) {
-        const float dx = e.position.x - dragStartX;
-        const float dy = dragStartY - e.position.y;
-        if (dragKind == DragKind::ZoomDrag && std::hypot(dx, dy) < 4.0f) return;
+        const float rawDx = e.position.x - dragStartX;
+        const float rawDy = dragStartY - e.position.y;
+        const float absX = std::abs(rawDx);
+        const float absY = std::abs(rawDy);
+        if (dragKind == DragKind::ZoomDrag && std::hypot(rawDx, rawDy) < 5.0f && !zoomDidDrag) return;
         if (dragKind == DragKind::ZoomDrag) zoomDidDrag = true;
 
-        double vs = 0.0, ve = 0.0;
-        const bool hasVis = src->getVisibleTimeBounds(vs, ve) && ve > vs;
-        const double minSec = hasVis ? std::max(0.0, vs - 0.5) : 0.0;
-        const double maxSec = hasVis ? std::max(minSec + 2.0, ve + 0.5)
-                                     : std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
-        const double totalSec = std::max(2.0, maxSec - minSec);
-        // Right drag zooms IN (smaller span), left drag zooms OUT (larger span)
-        const double nextSpan = std::clamp(dragInitViewSpan * std::exp(-static_cast<double>(dx) * 0.008), 1.0, totalSec);
-        const float initVSpan = std::max(4.0f, dragInitViewMaxMidi - dragInitViewMinMidi);
-        const float nextVSpan = std::clamp(initVSpan * std::exp(-dy * 0.008f), 8.0f, kMaxMidiLimit - kMinMidiLimit);
+        // Smart Melodyne soft axis lock: prevents accidental diagonal wobble while allowing smooth 2D zoom
+        if (zoomAxisLock == 0 && (absX >= 8.0f || absY >= 8.0f)) {
+            if (absX > absY * 2.0f) zoomAxisLock = 1;
+            else if (absY > absX * 2.0f) zoomAxisLock = 2;
+        }
+        const bool strictLock = e.mods.isShiftDown();
+        const float deadX = 6.0f;
+        const float deadY = 6.0f;
+        const float unlockOffAxis = 28.0f;
+
+        float effDx = 0.0f;
+        float effDy = 0.0f;
+        if (zoomAxisLock == 1) {
+            effDx = (absX > deadX) ? (rawDx > 0.0f ? absX - deadX : -(absX - deadX)) : 0.0f;
+            if (!strictLock && absY > unlockOffAxis) {
+                effDy = (rawDy > 0.0f ? absY - unlockOffAxis : -(absY - unlockOffAxis));
+            }
+        } else if (zoomAxisLock == 2) {
+            effDy = (absY > deadY) ? (rawDy > 0.0f ? absY - deadY : -(absY - deadY)) : 0.0f;
+            if (!strictLock && absX > unlockOffAxis) {
+                effDx = (rawDx > 0.0f ? absX - unlockOffAxis : -(absX - unlockOffAxis));
+            }
+        } else {
+            effDx = (absX > deadX) ? (rawDx > 0.0f ? absX - deadX : -(absX - deadX)) : 0.0f;
+            effDy = (absY > deadY) ? (rawDy > 0.0f ? absY - deadY : -(absY - deadY)) : 0.0f;
+        }
+
+        // Hold Alt while dragging for surgical fine-precision zoom (0.35x)
+        const double fine = (dragKind == DragKind::ZoomDrag && e.mods.isAltDown()) ? 0.35 : 1.0;
+        const double sensX = 0.0052 * fine;
+        const float sensY = static_cast<float>(0.0058 * fine);
 
         const double anchorFracX = (dragKind == DragKind::ZoomDrag)
             ? std::clamp(static_cast<double>(dragStartX - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0)
@@ -5742,13 +5905,19 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
             ? std::clamp((plot.getBottom() - dragStartY) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f)
             : 0.5f;
 
-        viewSpanSec = nextSpan;
-        viewStartSec = std::clamp(zoomAnchorTime - anchorFracX * nextSpan, minSec, std::max(minSec, maxSec - nextSpan));
-        viewMinMidi = std::clamp(zoomAnchorMidi - anchorFracY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
-        viewMaxMidi = viewMinMidi + nextVSpan;
+        const double nextSpan = dragInitViewSpan * std::exp(-static_cast<double>(effDx) * sensX);
+        const float initVSpan = std::max(kMinViewSpanMidi, dragInitViewMaxMidi - dragInitViewMinMidi);
+        const float nextVSpan = initVSpan * std::exp(-effDy * sensY);
 
+        double minSec = 0.0, maxSec = 10.0;
+        getTimeBounds(minSec, maxSec);
+        const double clampedSpan = std::clamp(nextSpan, kMinViewSpanSec, std::max(kMinViewSpanSec, maxSec - minSec));
+        const float clampedVSpan = std::clamp(nextVSpan, kMinViewSpanMidi, kMaxMidiLimit - kMinMidiLimit);
+        const double nextStart = zoomAnchorTime - anchorFracX * clampedSpan;
+        const float nextMinMidi = zoomAnchorMidi - anchorFracY * clampedVSpan;
+
+        setViewportImmediate(nextStart, clampedSpan, nextMinMidi, nextMinMidi + clampedVSpan);
         showDragTooltip = false;
-        updateScrollBars();
         repaint();
         return;
     }
@@ -6310,28 +6479,9 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
     }
 
     if (dragKind == DragKind::ZoomDrag && !zoomDidDrag) {
-        if (auto* src = getPrimaryARASource()) {
-            const auto plot = getEditorPlotBounds();
-            const double sr = std::max(8000.0, src->getSampleRate());
-            double vs = 0.0, ve = 0.0;
-            const bool hasVis = src->getVisibleTimeBounds(vs, ve) && ve > vs;
-            const double minSec = hasVis ? std::max(0.0, vs - 0.5) : 0.0;
-            const double maxSec = hasVis ? std::max(minSec + 2.0, ve + 0.5)
-                                         : std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
-            const double totalSec = std::max(2.0, maxSec - minSec);
-            const double factorX = zoomAltDown ? 1.32 : 0.74;
-            const float factorY = zoomAltDown ? 1.15f : 0.87f;
-            const double nextSpan = std::clamp(dragInitViewSpan * factorX, 1.0, totalSec);
-            const float initVSpan = std::max(4.0f, dragInitViewMaxMidi - dragInitViewMinMidi);
-            const float nextVSpan = std::clamp(initVSpan * factorY, 8.0f, kMaxMidiLimit - kMinMidiLimit);
-            const double anchorFracX = std::clamp(static_cast<double>(dragStartX - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0);
-            const float anchorFracY = std::clamp((plot.getBottom() - dragStartY) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
-            viewSpanSec = nextSpan;
-            viewStartSec = std::clamp(zoomAnchorTime - anchorFracX * nextSpan, minSec, std::max(minSec, maxSec - nextSpan));
-            viewMinMidi = std::clamp(zoomAnchorMidi - anchorFracY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
-            viewMaxMidi = viewMinMidi + nextVSpan;
-            updateScrollBars();
-        }
+        const double factorX = zoomAltDown ? 1.47 : 0.68;
+        const float factorY = zoomAltDown ? 1.25f : 0.80f;
+        applyZoomStepAround(factorX, factorY, dragStartX, dragStartY, true);
     }
 
     dragKind = DragKind::None;
@@ -6339,6 +6489,7 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
     activeVoviousHandle = VoviousHandle::None;
     dragInitNotes.clear();
     zoomDidDrag = false;
+    zoomAxisLock = 0;
     showDragTooltip = false;
     setMouseCursor(getActiveToolCursor());
     repaint();
@@ -6357,16 +6508,14 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
         return;
     }
     if (getCornerZoomRect().contains(e.position)) {
-        fitViewToClip();
-        repaint();
+        fitViewToClip(true);
         return;
     }
     auto* src = getPrimaryARASource();
     if (!src) return;
     const auto plot = getEditorPlotBounds();
     if (activeTool == ToolMode::Zoom && plot.contains(e.position)) {
-        fitViewToClip();
-        repaint();
+        fitViewToClip(true);
         return;
     }
     const double sr = std::max(8000.0, src->getSampleRate());
@@ -6584,37 +6733,27 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
 
 void ToneBlobAudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
     if (e.mods.isCommandDown() || e.mods.isCtrlDown()) {
-        const auto plot = getEditorPlotBounds();
+        if (std::abs(wheel.deltaY) < 1e-5f) return;
+        const double zoomAmt = std::clamp(static_cast<double>(wheel.deltaY) * (wheel.isSmooth ? 1.85 : 1.05), -0.45, 0.45);
+        const double factor = std::exp(-zoomAmt);
+        const bool animate = !wheel.isSmooth;
         if (e.mods.isAltDown()) {
-            const float anchorM = screenYToMidi(std::clamp(e.position.y, plot.getY(), plot.getBottom()), plot);
-            const float anchorFracY = std::clamp((plot.getBottom() - e.position.y) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
-            const float nextVSpan = std::clamp((viewMaxMidi - viewMinMidi) * (wheel.deltaY > 0.0f ? 0.85f : 1.18f), 8.0f, kMaxMidiLimit - kMinMidiLimit);
-            viewMinMidi = std::clamp(anchorM - anchorFracY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
-            viewMaxMidi = viewMinMidi + nextVSpan;
+            applyZoomStepAround(1.0, static_cast<float>(factor), e.position.x, e.position.y, animate);
+        } else if (e.mods.isShiftDown()) {
+            applyZoomStepAround(factor, static_cast<float>(std::exp(-zoomAmt * 0.72)), e.position.x, e.position.y, animate);
         } else {
-            double minSec = 0.0, maxSec = 120.0;
-            if (auto* src = getPrimaryARASource()) {
-                double vs = 0.0, ve = 0.0;
-                if (src->getVisibleTimeBounds(vs, ve) && ve > vs) {
-                    minSec = std::max(0.0, vs - 0.5);
-                    maxSec = std::max(minSec + 2.0, ve + 0.5);
-                } else {
-                    maxSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / std::max(8000.0, src->getSampleRate()));
-                }
-            }
-            const double totalSec = std::max(2.0, maxSec - minSec);
-            const double anchorT = std::max(minSec, screenXToTime(std::clamp(e.position.x, plot.getX(), plot.getRight()), plot));
-            const double anchorFracX = std::clamp(static_cast<double>(e.position.x - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0);
-            const double nextSpan = std::clamp(viewSpanSec * (wheel.deltaY > 0.0f ? 0.80 : 1.25), 1.0, totalSec);
-            viewSpanSec = nextSpan;
-            viewStartSec = std::clamp(anchorT - anchorFracX * nextSpan, minSec, std::max(minSec, maxSec - nextSpan));
+            applyZoomStepAround(factor, 1.0f, e.position.x, e.position.y, animate);
         }
-    } else if (e.mods.isShiftDown() || std::abs(wheel.deltaX) > std::abs(wheel.deltaY)) {
+        return;
+    }
+    zoomAnimActive = false;
+    zoomAnimHasAnchor = false;
+    if (e.mods.isShiftDown() || std::abs(wheel.deltaX) > std::abs(wheel.deltaY)) {
         const float d = std::abs(wheel.deltaX) > std::abs(wheel.deltaY) ? -wheel.deltaX : -wheel.deltaY;
         viewStartSec += d * viewSpanSec * 0.45;
     } else {
         const float vSpan = viewMaxMidi - viewMinMidi;
-        const float shift = wheel.deltaY * 4.5f;
+        const float shift = wheel.deltaY * (wheel.isSmooth ? 6.0f : 4.5f);
         viewMinMidi = std::clamp(viewMinMidi + shift, kMinMidiLimit, kMaxMidiLimit - vSpan);
         viewMaxMidi = viewMinMidi + vSpan;
     }
