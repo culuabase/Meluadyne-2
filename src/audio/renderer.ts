@@ -853,11 +853,13 @@ export function renderEditedAudioBuffer(
     const nextNote = nIdx < sortedNotes.length - 1 ? sortedNotes[nIdx + 1] : null;
     const origStartIdx = Math.max(0, Math.floor(note.origStart * sr));
     const origEndIdx = Math.min(srcMono.length, Math.floor(note.origEnd * sr));
-    const origLen = Math.max(1, origEndIdx - origStartIdx);
+    if (origEndIdx <= origStartIdx) continue;
+    const origLen = origEndIdx - origStartIdx;
 
     const outStartIdx = Math.max(0, Math.floor(note.start * sr));
     const outEndIdx = Math.min(outLen, Math.floor(note.end * sr));
-    const noteOutLen = Math.max(1, outEndIdx - outStartIdx);
+    if (outStartIdx >= outLen || outEndIdx <= outStartIdx) continue;
+    const noteOutLen = outEndIdx - outStartIdx;
     const linearGain = dbToLinear(note.gainDb);
 
     // Check average/peak shift & whether the note is completely unedited (bit-exact bypass!)
@@ -1027,8 +1029,13 @@ export function renderEditedAudioBuffer(
   // Gentle soft-knee tanh ceiling limiter to prevent digital clipping after boosts
   for (let i = 0; i < outLen; i++) {
     const x = out[i];
-    if (x > 0.94) out[i] = 0.94 + 0.06 * Math.tanh((x - 0.94) / 0.06);
-    else if (x < -0.94) out[i] = -0.94 + 0.06 * Math.tanh((x + 0.94) / 0.06);
+    if (!Number.isFinite(x)) {
+      out[i] = 0;
+    } else if (x > 0.94) {
+      out[i] = 0.94 + 0.06 * Math.tanh((x - 0.94) / 0.06);
+    } else if (x < -0.94) {
+      out[i] = -0.94 + 0.06 * Math.tanh((x + 0.94) / 0.06);
+    }
   }
 
   return outBuffer;

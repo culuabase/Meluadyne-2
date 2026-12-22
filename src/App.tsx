@@ -99,6 +99,9 @@ export default function App() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadTimerRef = useRef<number | null>(null);
+  const loadGenRef = useRef<number>(0);
+  const noticeTimerRef = useRef<number | null>(null);
 
   const [trackName, setTrackName] = useState('Pop Lead (Mẫu offline)');
   const [trackLoadSeq, setTrackLoadSeq] = useState(0);
@@ -160,7 +163,11 @@ export default function App() {
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
-    setTimeout(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
       setNotice((prev) => (prev === msg ? null : prev));
     }, 2800);
   }, []);
@@ -259,9 +266,18 @@ export default function App() {
       renderedBufferRef.current = null;
       renderedDirtyRef.current = true;
 
+      if (loadTimerRef.current !== null) {
+        window.clearTimeout(loadTimerRef.current);
+        loadTimerRef.current = null;
+      }
+      const loadGen = ++loadGenRef.current;
+
       // Run YIN pitch analysis off the click paint frame so UI remains snappy
-      setTimeout(() => {
+      loadTimerRef.current = window.setTimeout(() => {
+        loadTimerRef.current = null;
+        if (loadGen !== loadGenRef.current) return;
         const result = analyzeAudioBuffer(buffer);
+        if (loadGen !== loadGenRef.current) return;
         setTrackName(name);
         setDuration(result.duration);
         setGlobalPeaks(result.peaks);
@@ -522,6 +538,12 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      if (loadTimerRef.current !== null) {
+        window.clearTimeout(loadTimerRef.current);
+      }
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
       if (holdAuditionTimerRef.current !== null) {
         window.clearTimeout(holdAuditionTimerRef.current);
       }
@@ -585,6 +607,9 @@ export default function App() {
       };
 
       recorder.onstop = async () => {
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
+        }
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         try {

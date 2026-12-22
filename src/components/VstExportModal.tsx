@@ -87,7 +87,7 @@ export const VstExportModal: React.FC<VstExportModalProps> = ({ open, onClose })
               Xuất Plugin ARA2 / VST3 cho Cubase (Build sẵn trên GitHub Actions)
             </h2>
             <p className="mt-0.5 text-xs text-[#8b92a1]">
-              Tích hợp sẵn JUCE 7.0.12 + Celemony ARA_SDK 2.2.0 + workflow GitHub Actions tự biên dịch file .vst3 cho Windows và macOS.
+              Tích hợp sẵn JUCE 7.0.12 + Celemony ARA_SDK 2.2.0 + workflow GitHub Actions tự biên dịch file .vst3 cho Windows_x64.
             </p>
           </div>
           <button

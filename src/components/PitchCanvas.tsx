@@ -273,6 +273,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   }, [blobScale]);
   const [isGrabbing, setIsGrabbing] = useState<boolean>(false);
   const dragRef = useRef<DragState | null>(null);
+  const lastMutatedNotesRef = useRef<PitchNote[] | null>(null);
   const freehandPtsRef = useRef<CustomCurveNode[]>([]);
   const worldStrokeRef = useRef<Array<{ time: number; midi: number }>>([]);
   const cornerDragRef = useRef<{
@@ -1689,6 +1690,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return;
     }
 
+    lastMutatedNotesRef.current = null;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -2519,6 +2521,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
+    lastMutatedNotesRef.current = updated;
     onNotesChange(updated, false);
   };
 
@@ -2706,8 +2709,10 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         marquee: '',
         scrub: '',
       };
-      onNotesChange(notes, true, labelMap[drag.kind]);
+      const commitNotes = lastMutatedNotesRef.current ?? notes;
+      onNotesChange(commitNotes, true, labelMap[drag.kind]);
     }
+    lastMutatedNotesRef.current = null;
     dragRef.current = null;
     setDragLabel(null);
   };

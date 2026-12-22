@@ -231,7 +231,7 @@ export const MelodyneMenuBar: React.FC<MelodyneMenuBarProps> = ({
               <button className={itemCls} onClick={() => run(onToggleSolo)}>
                 <span className="flex items-center gap-1.5">
                   {checkMark(isSolo)}
-                  <span>Chế độ Solo vocal (S)</span>
+                  <span>Chế độ Solo vocal</span>
                 </span>
               </button>
               <button className={itemCls} onClick={() => run(onToggleSnapToScale)}>

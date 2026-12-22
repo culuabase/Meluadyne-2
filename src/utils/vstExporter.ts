@@ -89,7 +89,7 @@ export function loadSavedPluginCode(): string {
 
 export function incrementPatchVersion(version: string): string {
   const m = version.match(/^(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return '1.2.6';
+  if (!m) return LATEST_VST_VERSION;
   const major = Number(m[1]);
   const minor = Number(m[2]);
   const patch = Number(m[3]) + 1;
@@ -126,9 +126,9 @@ function versionToBundleSlug(version: string): string {
 export function generateJuceVstProjectFiles(config: VstExportConfig): GeneratedVstFile[] {
   const targetName = sanitizeIdentifier(config.pluginName);
   const version = (config.version || LATEST_VST_VERSION).trim();
-  const versionSlug = versionToBundleSlug(version) || '110';
+  const versionSlug = versionToBundleSlug(version) || versionToBundleSlug(LATEST_VST_VERSION);
   const mfgCode = sanitizeFourCC(config.manufacturerCode, 'LocA');
-  const plugCode = sanitizeFourCC(config.pluginCode, 'ML11');
+  const plugCode = sanitizeFourCC(config.pluginCode, LATEST_PLUGIN_CODE);
   const isAra = config.enableAra2;
   const productName = `${targetName}_v${version}`;
 
