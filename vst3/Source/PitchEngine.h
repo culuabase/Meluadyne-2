@@ -95,6 +95,7 @@ public:
     float getDetectedMidi() const noexcept { return lastDetectedMidi; }
     float getTargetMidi() const noexcept { return lastTargetMidi; }
     int getLatencySamples() const noexcept { return fixedDryDelay; }
+    int getGrainCenterLag() const noexcept { return fixedCenterLag; }
     const std::vector<float>& getHistoryCurve() const noexcept { return midiHistory; }
 
     static float snapToScale(float midi, int keyRoot, ScaleType scale);
@@ -107,7 +108,7 @@ private:
     float detectYin(const float* ring, int writeIdx, int windowSize);
     static float detectYinLinear(const float* data, int windowSize, double sampleRate, std::vector<float>& cmndf);
     float sampleRingCubic(const float* ring, float index) const noexcept;
-    int findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift) const noexcept;
+    int findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift, int preferredOff) const noexcept;
     void updateFormantFilter(float formantSemitones);
     float processFormantSample(float x);
 
@@ -126,6 +127,7 @@ private:
     int fixedCenterLag = 1224;
     int fixedDryDelay = 1736;
     int hopCounter = 0;
+    int lastAlignedOff = 0;
     int historyPos = 0;
 
     float smoothedShiftSemitones = 0.0f;

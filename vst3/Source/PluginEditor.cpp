@@ -1007,7 +1007,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addSeparator();
         m.addItem(35, "Keyboard Shortcuts...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.10 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.12 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Space (Solo OFF): Play/Stop with Cubase music", false);
         m.addItem(48, "Space (Solo ON): Solo vocal inside VST3", false);
@@ -3647,7 +3647,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText("studio", rx - 83, 0, 37, my, juce::Justification::centredLeft);
         g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
         g.setFont(juce::Font(9.5f, juce::Font::plain));
-        g.drawText("v1.2.10", rx - 46, 0, 38, my, juce::Justification::centredRight);
+        g.drawText("v1.2.12", rx - 46, 0, 38, my, juce::Justification::centredRight);
     }
 
     // 2. Main Toolbar (42px)
@@ -4541,8 +4541,11 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 const auto* prev = i > 0 ? &notes[i - 1] : nullptr;
                 const auto* next = i + 1 < notes.size() ? &notes[i + 1] : nullptr;
                 const double prevGap = prev ? static_cast<double>(b.startSample - prev->endSample) / sr : 99.0;
-                const bool connected = prev != nullptr && prevGap >= -0.02 && prevGap <= 0.10
-                    && std::abs(b.targetMidi - prev->targetMidi) <= 7.0f;
+                const bool connected = prev != nullptr && !prev->isSibilant && !b.isSibilant
+                    && prevGap >= -0.02 && prevGap <= 0.08
+                    && std::abs(b.targetMidi - prev->targetMidi) <= 6.0f
+                    && toneblob::OfflinePitchEngine::sampleSibilantMask(*prev, 1.0f) < 0.5f
+                    && toneblob::OfflinePitchEngine::sampleSibilantMask(b, 0.0f) < 0.5f;
                 const int steps = std::clamp(std::max(static_cast<int>(b.contour.size() * 2), static_cast<int>(bw / 1.4f)), 24, 360);
 
                 if (b.isSibilant) { started = false; continue; }
@@ -4568,7 +4571,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                         dispMidi = toneblob::OfflinePitchEngine::evaluateDisplayedMidi(b, t, sr, prev, next);
                     }
                     const float py = midiToScreenY(dispMidi, plot);
-                    if (!started) {
+                    if (!started || (s == 0 && !connected)) {
                         pitchCurve.startNewSubPath(px, py);
                         started = true;
                     } else if (s == 0 && connected) {

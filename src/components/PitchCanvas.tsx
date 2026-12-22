@@ -1254,7 +1254,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const samplesCount = Math.max(24, Math.min(360, Math.max(contourLen * 2, Math.ceil(bw / 1.4))));
           const prev = idx > 0 ? sorted[idx - 1] : null;
           const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
-          const connected = prev && note.start - prev.end >= -0.02 && note.start - prev.end <= 0.1 && Math.abs(note.targetMidi - prev.targetMidi) <= 7;
+          const connected =
+            prev &&
+            !prev.isSibilant &&
+            !note.isSibilant &&
+            note.start - prev.end >= -0.02 &&
+            note.start - prev.end <= 0.08 &&
+            Math.abs(note.targetMidi - prev.targetMidi) <= 6 &&
+            sampleSibilantMask(prev, 1) < 0.5 &&
+            sampleSibilantMask(note, 0) < 0.5;
 
           if (note.isSibilant) {
             started = false;

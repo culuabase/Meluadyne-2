@@ -497,7 +497,7 @@ export const MelodyneMenuBar: React.FC<MelodyneMenuBarProps> = ({
             isClassic ? 'text-[#727885]' : 'text-[#6b7280]'
           }`}
         >
-          v1.2.10
+          v1.2.12
         </span>
       </div>
     </div>

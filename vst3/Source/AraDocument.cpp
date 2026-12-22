@@ -674,7 +674,9 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
                 float noteFormant = 0.0f;
                 float noteGain = 0.0f;
                 if (tbSrc != nullptr && cachedNotes != nullptr && cachedNotesOwner == tbSrc && !localParams.bypassed) {
-                    const int64_t subMid = srcSamplePos + static_cast<int64_t>(std::llround((off + subLen * 0.5) * srRatio));
+                    const int64_t rawSubMid = srcSamplePos + static_cast<int64_t>(std::llround((off + subLen * 0.5) * srRatio));
+                    const int64_t lagSrc = static_cast<int64_t>(std::llround(pitchEngine.getGrainCenterLag() * srRatio));
+                    const int64_t subMid = std::max<int64_t>(0, rawSubMid - lagSrc);
                     toneblob::OfflinePitchEngine::evaluateClipCorrectionAt(*cachedNotes, subMid, srcSr,
                                                                            noteShift, noteFormant, noteGain);
                 }

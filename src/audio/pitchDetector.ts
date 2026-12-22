@@ -676,7 +676,7 @@ export function analyzeMonoSamples(
   for (let i = 0; i < totalFrames; i++) frames[i].midi = smoothedMidi[i];
 
   // Segment contiguous voiced frames into discrete Note Blobs with edge spike trimming
-  const rawSegments: Array<{ seg: TrackFrame[]; avgClarity: number }> = [];
+  const rawSegments: Array<{ seg: TrackFrame[]; avgClarity: number; peakRms: number }> = [];
   let current: TrackFrame[] = [];
   let gapFrames = 0;
   let jumpConfirm = 0;
@@ -701,7 +701,7 @@ export function analyzeMonoSamples(
       t = 0;
       while (t < 4 && hi - lo > minSegFrames && Math.abs(current[hi - 1].midi - bodyMed) > 1.9) { hi--; t++; }
       if (hi - lo >= minSegFrames && !(segPeakRms < maxRms * 0.03 && avgClarity < 0.6)) {
-        rawSegments.push({ seg: current.slice(lo, hi), avgClarity });
+        rawSegments.push({ seg: current.slice(lo, hi), avgClarity, peakRms: segPeakRms });
       }
     }
     current = [];
@@ -724,7 +724,16 @@ export function analyzeMonoSamples(
         if (Math.abs(f.midi - recentPitch) > 0.92 && current.length >= 12) {
           jumpConfirm++;
           if (jumpConfirm >= 4) {
-            const carry = Math.abs(current[current.length - 1].midi - f.midi) <= 2.5 ? [current[current.length - 1]] : [];
+            const carry: TrackFrame[] = [];
+            const popCount = Math.min(3, current.length);
+            for (let p = 0; p < popCount; p++) {
+              if (Math.abs(current[current.length - 1].midi - recentPitch) > 0.85) {
+                carry.push(current.pop()!);
+              } else {
+                break;
+              }
+            }
+            carry.reverse();
             commitSegment();
             current = [...carry, f];
             jumpConfirm = 0;
@@ -745,7 +754,7 @@ export function analyzeMonoSamples(
   commitSegment();
 
   // Convert raw segments into rich Melodyne PitchNote blobs
-  const rawNotes: Array<{ note: PitchNote; avgClarity: number }> = rawSegments.map(({ seg, avgClarity }, idx) => {
+  const rawNotes: Array<{ note: PitchNote; avgClarity: number; peakRms: number }> = rawSegments.map(({ seg, avgClarity, peakRms }, idx) => {
     const trimStart = Math.min(seg.length - 1, Math.floor(seg.length * 0.14));
     const trimEnd = Math.max(trimStart + 1, Math.floor(seg.length * 0.88));
     const stableMidis = seg.slice(trimStart, trimEnd).map((s) => s.midi);
@@ -760,45 +769,48 @@ export function analyzeMonoSamples(
     const rawIndices: number[] = [];
     for (let i = 0; i < seg.length; i += contourStep) {
       rawIndices.push(i);
-      rawDeltas.push(Math.max(-6.0, Math.min(6.0, seg[i].midi - origMidi)));
+      rawDeltas.push(Math.max(-5.0, Math.min(5.0, seg[i].midi - origMidi)));
     }
     if (rawIndices.length > 0 && rawIndices[rawIndices.length - 1] < seg.length - 1) {
       rawIndices.push(seg.length - 1);
-      rawDeltas.push(Math.max(-6.0, Math.min(6.0, seg[seg.length - 1].midi - origMidi)));
+      rawDeltas.push(Math.max(-5.0, Math.min(5.0, seg[seg.length - 1].midi - origMidi)));
     }
 
-    // 1) 5-tap median outlier killer
+    // 1) 7-tap median outlier killer
     const medDeltas = rawDeltas.map((v, k) => {
       const w: number[] = [];
-      for (let d = -2; d <= 2; d++) {
+      for (let d = -3; d <= 3; d++) {
         const j = k + d;
         if (j >= 0 && j < rawDeltas.length) w.push(rawDeltas[j]);
       }
-      const m5 = median(w);
-      return Math.abs(v - m5) > 1.25 ? m5 : v;
+      const m7 = median(w);
+      return Math.abs(v - m7) > 0.95 ? m7 : v;
     });
 
     // 2) Edge spike suppression (prevents sharp plosive flicks right at note start/end)
     const nPts = medDeltas.length;
-    const edgeN = Math.max(1, Math.min(5, Math.floor(nPts / 8)));
+    const edgeN = Math.max(2, Math.min(7, Math.floor(nPts / 6)));
     if (nPts > 2) {
       const leftRef = medDeltas[Math.min(nPts - 1, edgeN)];
       const rightRef = medDeltas[Math.max(0, nPts - 1 - edgeN)];
       for (let i = 0; i < edgeN; i++) {
         const diff = medDeltas[i] - leftRef;
-        if (Math.abs(diff) > 2.2) medDeltas[i] = leftRef + Math.max(-2.2, Math.min(2.2, diff)) * 0.65;
+        if (Math.abs(diff) > 1.6) medDeltas[i] = leftRef + Math.max(-1.6, Math.min(1.6, diff)) * 0.65;
       }
       for (let i = 0; i < edgeN; i++) {
         const ri = nPts - 1 - i;
         const diff = medDeltas[ri] - rightRef;
-        if (Math.abs(diff) > 2.2) medDeltas[ri] = rightRef + Math.max(-2.2, Math.min(2.2, diff)) * 0.65;
+        if (Math.abs(diff) > 1.6) medDeltas[ri] = rightRef + Math.max(-1.6, Math.min(1.6, diff)) * 0.65;
       }
     }
 
-    // 3) Melodyne-style zero-phase 4-pass Gaussian smoothing (~13ms sigma)
+    // 3) Time-calibrated Melodyne-style zero-phase Gaussian smoothing (sigma ~18ms)
+    const dtSec = Math.max(0.002, (origEnd - origStart) / Math.max(1, nPts - 1));
+    const sigmaPts = 0.018 / dtSec;
+    const passes = Math.max(4, Math.min(22, Math.round((sigmaPts * sigmaPts) / 0.44)));
     let bufA = [...medDeltas];
     let bufB = new Array<number>(nPts).fill(0);
-    for (let pass = 0; pass < 4; pass++) {
+    for (let pass = 0; pass < passes; pass++) {
       for (let k = 0; k < nPts; k++) {
         const p0 = bufA[Math.max(0, k - 1)];
         const p1 = bufA[k];
@@ -810,9 +822,14 @@ export function analyzeMonoSamples(
 
     const contour: PitchContourPoint[] = rawIndices.map((segIdx, k) => {
       const t = seg.length > 1 ? segIdx / (seg.length - 1) : 0;
+      let v = bufA[k];
+      if (Math.abs(v) > 3.2) {
+        const sgn = v >= 0 ? 1 : -1;
+        v = sgn * (3.2 + 1.6 * Math.tanh((Math.abs(v) - 3.2) / 1.6));
+      }
       return {
         t,
-        origDelta: Math.max(-6.0, Math.min(6.0, bufA[k])),
+        origDelta: Math.max(-4.8, Math.min(4.8, v)),
         amp: Math.min(1, seg[segIdx].rms / maxSegRms),
       };
     });
@@ -826,6 +843,7 @@ export function analyzeMonoSamples(
 
     return {
       avgClarity,
+      peakRms,
       note: {
         id: `note_${idx + 1}_${Math.round(origStart * 1000)}`,
         origStart,
@@ -847,13 +865,16 @@ export function analyzeMonoSamples(
     };
   });
 
-  // Post-segmentation octave-stub repair: fold/drop tiny bogus ±12st blobs between sustained vocal notes
+  // Post-segmentation octave-stub & ghost-artifact repair
   const notes: PitchNote[] = [];
   for (let i = 0; i < rawNotes.length; i++) {
     const n = rawNotes[i].note;
     const durSec = n.end - n.start;
-    const hasPrev = notes.length > 0 && n.start - notes[notes.length - 1].end < 0.14;
-    const hasNext = i + 1 < rawNotes.length && rawNotes[i + 1].note.start - n.end < 0.14;
+    const hasPrev = notes.length > 0 && n.start - notes[notes.length - 1].end < 0.16;
+    const hasNext = i + 1 < rawNotes.length && rawNotes[i + 1].note.start - n.end < 0.16;
+    if (durSec < 0.095 && !hasPrev && !hasNext && (rawNotes[i].avgClarity < 0.8 || rawNotes[i].peakRms < maxRms * 0.08)) {
+      continue;
+    }
     if (durSec < 0.18 && (hasPrev || hasNext)) {
       const refMidi =
         hasPrev && hasNext
@@ -862,13 +883,35 @@ export function analyzeMonoSamples(
             ? notes[notes.length - 1].origMidi
             : rawNotes[i + 1].note.origMidi;
       const diff = n.origMidi - refMidi;
+      const prevDur = hasPrev ? notes[notes.length - 1].end - notes[notes.length - 1].start : 0;
+      const nextDur = hasNext ? rawNotes[i + 1].note.end - rawNotes[i + 1].note.start : 0;
+      const neighborRms = Math.max(
+        hasPrev ? rawNotes[Math.max(0, i - 1)].peakRms : 0,
+        hasNext ? rawNotes[i + 1].peakRms : 0
+      );
       if (diff > 9.0 && Math.abs(diff - 12) < 3.0) {
         n.origMidi -= 12;
         n.targetMidi -= 12;
       } else if (diff < -9.0 && Math.abs(diff + 12) < 3.0) {
         n.origMidi += 12;
         n.targetMidi += 12;
-      } else if (durSec < 0.085 && Math.abs(diff) > 7.0 && rawNotes[i].avgClarity < 0.8) {
+      } else if (
+        durSec < 0.095 &&
+        Math.abs(diff) > 5.0 &&
+        (prevDur >= 0.2 || nextDur >= 0.2) &&
+        (rawNotes[i].avgClarity < 0.84 || rawNotes[i].peakRms < neighborRms * 0.45)
+      ) {
+        continue;
+      } else if (
+        durSec < 0.095 &&
+        hasPrev &&
+        hasNext &&
+        Math.abs(diff) > 4.0 &&
+        Math.abs(notes[notes.length - 1].origMidi - rawNotes[i + 1].note.origMidi) > 4.0 &&
+        (rawNotes[i].avgClarity < 0.88 || rawNotes[i].peakRms < neighborRms * 0.65)
+      ) {
+        continue;
+      } else if (durSec < 0.085 && Math.abs(diff) > 7.0 && rawNotes[i].avgClarity < 0.82) {
         continue;
       }
     }
@@ -961,7 +1004,54 @@ export function analyzeMonoSamples(
       const maskLen = Math.max(16, Math.min(72, totalWingFrames));
       n.sibilantMask = new Array<number>(maskLen).fill(0);
 
-      if (!hasLead && !hasTrail) continue;
+      // Detect internal unvoiced sibilant/breath frames swallowed at voiced note edges
+      const isEdgeSibFrame = (fk: number): boolean => {
+        const f = frames[fk];
+        const hfToLp = f.hfRms / Math.max(f.lpRms, 1e-6);
+        const hiss = f.rms >= sibFloorRms && (hfToLp >= 0.62 || f.zcr >= 0.16) && f.maxClarity < 0.72;
+        const hfDom = f.rms >= breathFloorRms && f.hfRms >= f.rms * 0.48 && f.maxClarity < 0.68;
+        return hiss || hfDom;
+      };
+      const vLenFrames = wg.vEnd > wg.vStart ? wg.vEnd - wg.vStart : 0;
+      const maxEdgeScan = Math.min(28, Math.floor((vLenFrames * 2) / 5));
+      let intLeadEnd = wg.vStart;
+      let intMiss = 0;
+      for (let s = 0; s < maxEdgeScan; s++) {
+        const fk = wg.vStart + s;
+        if (fk >= nFrames) break;
+        if (isEdgeSibFrame(fk)) {
+          intLeadEnd = fk + 1;
+          intMiss = 0;
+        } else if (++intMiss > 1) break;
+      }
+      let intTrailStart = wg.vEnd;
+      intMiss = 0;
+      for (let s = 0; s < maxEdgeScan; s++) {
+        if (wg.vEnd <= s) break;
+        const fk = wg.vEnd - 1 - s;
+        if (fk <= intLeadEnd) break;
+        if (isEdgeSibFrame(fk)) {
+          intTrailStart = fk;
+          intMiss = 0;
+        } else if (++intMiss > 1) break;
+      }
+      const hasIntLead = intLeadEnd > wg.vStart + 1;
+      const hasIntTrail = intTrailStart + 1 < wg.vEnd;
+
+      if (!hasLead && !hasTrail) {
+        if (hasIntLead || hasIntTrail) {
+          const bSpan = Math.max(0.001, n.end - n.start);
+          for (let m = 0; m < maskLen; m++) {
+            const u = maskLen > 1 ? m / (maskLen - 1) : 0;
+            const tSec = n.start + u * bSpan;
+            const fk = Math.max(0, Math.min(nFrames - 1, Math.floor((tSec * sampleRate) / hopSize)));
+            if ((hasIntLead && fk < intLeadEnd) || (hasIntTrail && fk >= intTrailStart)) {
+              n.sibilantMask[m] = 1;
+            }
+          }
+        }
+        continue;
+      }
 
       for (let k = wg.fStart; k < wg.fEnd; k++) claimed[k] = 1;
 
@@ -983,7 +1073,9 @@ export function analyzeMonoSamples(
         const tSec = newStart + u * newSpan;
         const fk = Math.max(0, Math.min(nFrames - 1, Math.floor((tSec * sampleRate) / hopSize)));
         rawEnv[m] = Math.max(0.14, Math.min(1, frames[fk].rms / maxPeakRms));
-        n.sibilantMask[m] = tSec < vStartSec || tSec > vEndSec ? 1 : 0;
+        const inWing = tSec < vStartSec || tSec > vEndSec;
+        const inIntEdge = (hasIntLead && fk >= wg.vStart && fk < intLeadEnd) || (hasIntTrail && fk >= intTrailStart && fk < wg.vEnd);
+        n.sibilantMask[m] = inWing || inIntEdge ? 1 : 0;
       }
       n.waveformPeaks = rawEnv.map((_, m) => {
         const e0 = rawEnv[m > 0 ? m - 1 : m];
@@ -1040,17 +1132,28 @@ export function analyzeMonoSamples(
         let laneMidi = hasRegister ? regMidi : 58;
         let bestDist = 30;
         for (const vb of notes) {
-          if (vb.isSibilant) continue;
+          if (vb.isSibilant || vb.end - vb.start < 0.1) continue;
           const d = Math.min(Math.abs(vb.start - sbEnd), Math.abs(sbStart - vb.end));
           if (d < bestDist) {
             bestDist = d;
             laneMidi = vb.origMidi;
           }
         }
+        if (bestDist === 30) {
+          for (const vb of notes) {
+            if (vb.isSibilant) continue;
+            const d = Math.min(Math.abs(vb.start - sbEnd), Math.abs(sbStart - vb.end));
+            if (d < bestDist) {
+              bestDist = d;
+              laneMidi = vb.origMidi;
+            }
+          }
+        }
         const eLen = Math.max(16, Math.min(48, len));
+        const normRef = Math.max(islandPeak, maxRms * 0.45);
         const sbPeaks = Array.from({ length: eLen }, (_, m) => {
           const idx = s0 + Math.floor((m * (len - 1)) / Math.max(1, eLen - 1));
-          return Math.max(0.16, Math.min(0.92, frames[idx].rms / Math.max(0.00008, islandPeak)));
+          return Math.max(0.16, Math.min(0.8, frames[idx].rms / Math.max(0.00008, normRef)));
         });
         notes.push({
           id: `sib_${sibIdx++}_${Math.round(sbStart * 1000)}`,

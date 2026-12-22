@@ -868,46 +868,51 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 b.transitionSmoothPct = 0.0f;
                 b.isSibilant = false;
 
-                // High-resolution unclipped pitch contour (up to 240 pts/note, ±6st)
+                // High-resolution unclipped pitch contour (up to 240 pts/note, soft-capped ±4.8st)
                 const size_t numPts = std::clamp<size_t>(segLen, 16, 240);
+                const float durSec = static_cast<float>(std::max<int64_t>(1, b.endSample - b.startSample)) / static_cast<float>(sampleRate);
+                const float dtSec = durSec / static_cast<float>(std::max<size_t>(1, numPts - 1));
                 std::vector<float> rawContour(numPts, 0.0f);
                 for (size_t i = 0; i < numPts; ++i) {
                     const size_t idx = loIdx + (i * (segLen - 1)) / std::max<size_t>(1, numPts - 1);
-                    rawContour[i] = std::clamp(current[idx].midi - b.origMidi, -6.0f, 6.0f);
+                    rawContour[i] = std::clamp(current[idx].midi - b.origMidi, -5.0f, 5.0f);
                 }
 
-                // 1) 5-tap median outlier killer (removes consonant pops & 1-2 frame glitches)
+                // 1) 7-tap median outlier killer (removes consonant pops & 1-3 frame glitches)
                 std::vector<float> medContour(numPts, 0.0f);
-                std::vector<float> win5;
-                win5.reserve(5);
+                std::vector<float> win7;
+                win7.reserve(7);
                 for (size_t i = 0; i < numPts; ++i) {
-                    win5.clear();
-                    const int k0 = std::max(0, static_cast<int>(i) - 2);
-                    const int k1 = std::min(static_cast<int>(numPts) - 1, static_cast<int>(i) + 2);
-                    for (int k = k0; k <= k1; ++k) win5.push_back(rawContour[static_cast<size_t>(k)]);
-                    const float m5 = calcMedianInPlace(win5);
-                    medContour[i] = (std::abs(rawContour[i] - m5) > 1.25f) ? m5 : rawContour[i];
+                    win7.clear();
+                    const int k0 = std::max(0, static_cast<int>(i) - 3);
+                    const int k1 = std::min(static_cast<int>(numPts) - 1, static_cast<int>(i) + 3);
+                    for (int k = k0; k <= k1; ++k) win7.push_back(rawContour[static_cast<size_t>(k)]);
+                    const float m7 = calcMedianInPlace(win7);
+                    medContour[i] = (std::abs(rawContour[i] - m7) > 0.95f) ? m7 : rawContour[i];
                 }
 
                 // 2) Edge spike suppression (prevents sharp plosive flicks right at note start/end)
-                const size_t edgeN = std::clamp<size_t>(numPts / 8, 1, 5);
+                const size_t edgeN = std::clamp<size_t>(numPts / 6, 2, 7);
                 const float leftRef = medContour[std::min(numPts - 1, edgeN)];
                 const float rightRef = medContour[numPts > edgeN ? numPts - 1 - edgeN : 0];
                 for (size_t i = 0; i < edgeN; ++i) {
                     const float diff = medContour[i] - leftRef;
-                    if (std::abs(diff) > 2.2f) medContour[i] = leftRef + std::clamp(diff, -2.2f, 2.2f) * 0.65f;
+                    if (std::abs(diff) > 1.6f) medContour[i] = leftRef + std::clamp(diff, -1.6f, 1.6f) * 0.65f;
                 }
                 for (size_t i = 0; i < edgeN; ++i) {
                     const size_t ri = numPts - 1 - i;
                     const float diff = medContour[ri] - rightRef;
-                    if (std::abs(diff) > 2.2f) medContour[ri] = rightRef + std::clamp(diff, -2.2f, 2.2f) * 0.65f;
+                    if (std::abs(diff) > 1.6f) medContour[ri] = rightRef + std::clamp(diff, -1.6f, 1.6f) * 0.65f;
                 }
 
-                // 3) Melodyne-style zero-phase 4-pass Gaussian smoothing (~13ms sigma):
-                //    erases high-frequency pitch chatter while preserving natural vibrato (4.5-7Hz) & scoops!
+                // 3) Time-calibrated Melodyne-style zero-phase Gaussian smoothing (sigma ~18ms):
+                //    erases harsh high-frequency chatter while keeping natural vibrato (4.5-7Hz) & scoops silky!
+                constexpr float kTargetSigmaSec = 0.018f;
+                const float sigmaPts = kTargetSigmaSec / std::max(0.002f, dtSec);
+                const int passes = std::clamp(static_cast<int>(std::round((sigmaPts * sigmaPts) / 0.44f)), 4, 22);
                 std::vector<float> bufA = medContour;
                 std::vector<float> bufB(numPts, 0.0f);
-                for (int pass = 0; pass < 4; ++pass) {
+                for (int pass = 0; pass < passes; ++pass) {
                     for (size_t i = 0; i < numPts; ++i) {
                         const float p0 = bufA[i > 0 ? i - 1 : i];
                         const float p1 = bufA[i];
@@ -917,9 +922,15 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                     bufA.swap(bufB);
                 }
 
+                // Soft-ceiling compression above ±3.2st (keeps natural scoops, kills brick-wall spikes)
                 b.contour.resize(numPts, 0.0f);
                 for (size_t i = 0; i < numPts; ++i) {
-                    b.contour[i] = std::clamp(bufA[i], -6.0f, 6.0f);
+                    float v = bufA[i];
+                    if (std::abs(v) > 3.2f) {
+                        const float sgn = v >= 0.0f ? 1.0f : -1.0f;
+                        v = sgn * (3.2f + 1.6f * std::tanh((std::abs(v) - 3.2f) / 1.6f));
+                    }
+                    b.contour[i] = std::clamp(v, -4.8f, 4.8f);
                 }
 
                 // Independent smooth amplitude envelope for clean organic Melodyne blob shape
@@ -963,9 +974,18 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 const float recentMed = calcMedianInPlace(tail);
                 if (std::abs(f.midi - recentMed) > 0.92f && current.size() >= 12) {
                     if (++jumpConfirm >= 4) {
-                        // Only carry 1 smooth transition frame if interval is small (never pull wild +12st cliffs into next note!)
+                        // Pop the pending transition jump frames off the old note so it never develops a wild hook!
                         std::vector<Frame> carry;
-                        if (std::abs(current.back().midi - f.midi) <= 2.5f) carry.push_back(current.back());
+                        const size_t popCount = std::min<size_t>(3, current.size());
+                        for (size_t p = 0; p < popCount; ++p) {
+                            if (std::abs(current.back().midi - recentMed) > 0.85f) {
+                                carry.push_back(current.back());
+                                current.pop_back();
+                            } else {
+                                break;
+                            }
+                        }
+                        std::reverse(carry.begin(), carry.end());
                         commit();
                         current = std::move(carry);
                         current.push_back(f);
@@ -985,28 +1005,46 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     }
     commit();
 
-    // 7. Post-segmentation octave-stub repair: fold/drop tiny bogus ±12st blobs between sustained vocal notes!
+    // 7. Post-segmentation octave-stub & ghost-artifact repair
     std::vector<NoteBlob> cleaned;
     cleaned.reserve(blobs.size());
     for (size_t i = 0; i < blobs.size(); ++i) {
         auto b = std::move(blobs[i]);
         const double durSec = static_cast<double>(b.endSample - b.startSample) / sampleRate;
-        const bool hasPrev = !cleaned.empty() && static_cast<double>(b.startSample - cleaned.back().endSample) / sampleRate < 0.14;
-        const bool hasNext = (i + 1 < blobs.size()) && static_cast<double>(blobs[i + 1].startSample - b.endSample) / sampleRate < 0.14;
+        const bool hasPrev = !cleaned.empty() && static_cast<double>(b.startSample - cleaned.back().endSample) / sampleRate < 0.16;
+        const bool hasNext = (i + 1 < blobs.size()) && static_cast<double>(blobs[i + 1].startSample - b.endSample) / sampleRate < 0.16;
+
+        // Drop tiny isolated low-energy/low-clarity vocal fry or harmonic blips
+        if (durSec < 0.095 && !hasPrev && !hasNext && (metas[i].avgClarity < 0.80f || metas[i].peakRms < maxRms * 0.08f)) {
+            continue;
+        }
 
         if (durSec < 0.18 && (hasPrev || hasNext)) {
             const float refMidi = (hasPrev && hasNext)
                 ? 0.5f * (cleaned.back().origMidi + blobs[i + 1].origMidi)
                 : (hasPrev ? cleaned.back().origMidi : blobs[i + 1].origMidi);
             const float diff = b.origMidi - refMidi;
+            const double prevDur = hasPrev ? static_cast<double>(cleaned.back().endSample - cleaned.back().startSample) / sampleRate : 0.0;
+            const double nextDur = hasNext ? static_cast<double>(blobs[i + 1].endSample - blobs[i + 1].startSample) / sampleRate : 0.0;
+            const float neighborRms = std::max(
+                hasPrev ? metas[i > 0 ? i - 1 : 0].peakRms : 0.0f,
+                hasNext ? metas[i + 1].peakRms : 0.0f
+            );
             if (diff > 9.0f && std::abs(diff - 12.0f) < 3.0f) {
                 b.origMidi -= 12.0f;
                 b.targetMidi -= 12.0f;
             } else if (diff < -9.0f && std::abs(diff + 12.0f) < 3.0f) {
                 b.origMidi += 12.0f;
                 b.targetMidi += 12.0f;
-            } else if (durSec < 0.085 && std::abs(diff) > 7.0f && metas[i].avgClarity < 0.80f) {
-                continue; // drop short isolated consonant/harmonic artifact
+            } else if (durSec < 0.095 && std::abs(diff) > 5.0f && (prevDur >= 0.20 || nextDur >= 0.20)
+                       && (metas[i].avgClarity < 0.84f || metas[i].peakRms < neighborRms * 0.45f)) {
+                continue; // drop short consonant/fry stub attached to a sustained note
+            } else if (durSec < 0.095 && hasPrev && hasNext && std::abs(diff) > 4.0f
+                       && std::abs(cleaned.back().origMidi - blobs[i + 1].origMidi) > 4.0f
+                       && (metas[i].avgClarity < 0.88f || metas[i].peakRms < neighborRms * 0.65f)) {
+                continue; // drop tiny mid-leap harmonic transition blip (e.g. bar 63.4)
+            } else if (durSec < 0.085 && std::abs(diff) > 7.0f && metas[i].avgClarity < 0.82f) {
+                continue;
             }
         }
         cleaned.push_back(std::move(b));
@@ -1108,7 +1146,49 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
             const size_t maskLen = std::clamp<size_t>(totalFrames, 16, 72);
             b.sibilantMask.assign(maskLen, 0.0f);
 
+            // Detect internal unvoiced sibilant/breath frames swallowed at the edges of voiced notes
+            // (matches Melodyne 5's leading 's/x/ch/h' purple-striped consonant attached right onto a sung vowel!)
+            const auto isEdgeSibFrame = [&](size_t fk) noexcept -> bool {
+                const auto& f = frames[fk];
+                const float hfToLp = f.hfRms / std::max(f.lpRms, 1e-6f);
+                const bool hiss = (f.rms >= sibFloorRms) && (hfToLp >= 0.62f || f.zcr >= 0.16f) && (f.maxClarity < 0.72f);
+                const bool hfDom = (f.rms >= breathFloorRms) && (f.hfRms >= f.rms * 0.48f) && (f.maxClarity < 0.68f);
+                return hiss || hfDom;
+            };
+            const size_t vLenFrames = wg.vEnd > wg.vStart ? (wg.vEnd - wg.vStart) : 0;
+            const size_t maxEdgeScan = std::min<size_t>(28, (vLenFrames * 2) / 5);
+            size_t intLeadEnd = wg.vStart;
+            int intMiss = 0;
+            for (size_t s = 0; s < maxEdgeScan; ++s) {
+                const size_t fk = wg.vStart + s;
+                if (fk >= nFrames) break;
+                if (isEdgeSibFrame(fk)) { intLeadEnd = fk + 1; intMiss = 0; }
+                else if (++intMiss > 1) break;
+            }
+            size_t intTrailStart = wg.vEnd;
+            intMiss = 0;
+            for (size_t s = 0; s < maxEdgeScan; ++s) {
+                if (wg.vEnd <= s) break;
+                const size_t fk = wg.vEnd - 1 - s;
+                if (fk <= intLeadEnd) break;
+                if (isEdgeSibFrame(fk)) { intTrailStart = fk; intMiss = 0; }
+                else if (++intMiss > 1) break;
+            }
+            const bool hasIntLead = (intLeadEnd > wg.vStart + 1);
+            const bool hasIntTrail = (intTrailStart + 1 < wg.vEnd);
+
             if (!hasLead && !hasTrail) {
+                if (hasIntLead || hasIntTrail) {
+                    const int64_t bSpan = std::max<int64_t>(1, b.endSample - b.startSample);
+                    for (size_t m = 0; m < maskLen; ++m) {
+                        const float u = maskLen > 1 ? static_cast<float>(m) / static_cast<float>(maskLen - 1) : 0.0f;
+                        const int64_t samp = b.startSample + static_cast<int64_t>(u * static_cast<float>(bSpan));
+                        const size_t fk = std::min(nFrames - 1, static_cast<size_t>(std::max<int64_t>(0, samp) / hop));
+                        if ((hasIntLead && fk < intLeadEnd) || (hasIntTrail && fk >= intTrailStart)) {
+                            b.sibilantMask[m] = 1.0f;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -1132,7 +1212,9 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 const size_t fk = std::min(nFrames - 1, static_cast<size_t>(std::max<int64_t>(0, samp) / hop));
                 rawEnv[m] = std::clamp(frames[fk].rms / maxPeakRms, 0.14f, 1.0f);
                 const bool inWing = (samp < vStartSamp) || (samp > vEndSamp);
-                b.sibilantMask[m] = inWing ? 1.0f : 0.0f;
+                const bool inIntEdge = (hasIntLead && fk >= wg.vStart && fk < intLeadEnd)
+                    || (hasIntTrail && fk >= intTrailStart && fk < wg.vEnd);
+                b.sibilantMask[m] = (inWing || inIntEdge) ? 1.0f : 0.0f;
             }
             b.envPeaks.resize(maskLen, 0.4f);
             for (size_t m = 0; m < maskLen; ++m) {
@@ -1184,23 +1266,34 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 sb.origEndSample = sb.endSample;
                 sb.isSibilant = true;
                 sb.transitionSmoothPct = 0.0f;
-                // Place standalone breath/sibilant cleanly near the closest voiced note pitch lane
+                // Place standalone breath/sibilant cleanly near the closest sustained voiced note pitch lane
                 float laneMidi = hasRegister ? regMidi : 58.0f;
                 int64_t bestDist = static_cast<int64_t>(sampleRate * 30.0);
                 for (const auto& vb : blobs) {
                     if (vb.isSibilant) continue;
+                    const double vbDur = static_cast<double>(vb.endSample - vb.startSample) / sampleRate;
+                    if (vbDur < 0.10) continue;
                     const int64_t d = std::min(std::abs(vb.startSample - sb.endSample), std::abs(sb.startSample - vb.endSample));
                     if (d < bestDist) { bestDist = d; laneMidi = vb.origMidi; }
+                }
+                if (bestDist == static_cast<int64_t>(sampleRate * 30.0)) {
+                    for (const auto& vb : blobs) {
+                        if (vb.isSibilant) continue;
+                        const int64_t d = std::min(std::abs(vb.startSample - sb.endSample), std::abs(sb.startSample - vb.endSample));
+                        if (d < bestDist) { bestDist = d; laneMidi = vb.origMidi; }
+                    }
                 }
                 sb.origMidi = laneMidi;
                 sb.targetMidi = laneMidi;
                 const size_t eLen = std::clamp<size_t>(len, 16, 48);
-                sb.envPeaks.resize(eLen, 0.4f);
+                sb.envPeaks.resize(eLen, 0.32f);
                 sb.sibilantMask.assign(eLen, 1.0f);
                 sb.contour.assign(16, 0.0f);
+                // Scale standalone breath height relative to phrase level so quiet hiss tails stay slim like Melodyne 5
+                const float normRef = std::max(islandPeak, maxRms * 0.45f);
                 for (size_t m = 0; m < eLen; ++m) {
                     const size_t idx = s0 + (m * (len - 1)) / std::max<size_t>(1, eLen - 1);
-                    sb.envPeaks[m] = std::clamp(frames[idx].rms / std::max(0.00008f, islandPeak), 0.16f, 0.92f);
+                    sb.envPeaks[m] = std::clamp(frames[idx].rms / std::max(0.00008f, normRef), 0.16f, 0.80f);
                 }
                 blobs.push_back(std::move(sb));
             }
@@ -1216,12 +1309,12 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
 
 void OfflinePitchEngine::prepare(double sampleRate, int /*maxBlockSize*/) {
     sr = sampleRate > 8000.0 ? sampleRate : 44100.0;
-    // Studio-grade 36ms Hann window with 75% overlap (hop = grain/4) + full-period ±11ms WSOLA search:
-    // eliminates comb-filter phase cancellation (0.00 dB loss from -12st to +12st!) and vocal stutter.
+    // Studio-grade 36ms Hann window with 87.5% overlap (hop = grain/8) + continuity-locked ±8.5ms WSOLA search:
+    // eliminates comb-filter phase jumps, robotic warble, and modulation distortion on vocals!
     grainSize = static_cast<int>(std::clamp(sr * 0.036, 1024.0, 2048.0));
-    grainSize = std::max(1024, (grainSize / 4) * 4);
-    hopSize = std::max(256, grainSize / 4);
-    const int maxAlignShift = std::min(static_cast<int>(sr * 0.011), grainSize);
+    grainSize = std::max(1024, (grainSize / 8) * 8);
+    hopSize = std::max(128, grainSize / 8);
+    const int maxAlignShift = std::min(static_cast<int>(sr * 0.0085), grainSize / 2);
     fixedCenterLag = grainSize + maxAlignShift + 64;
     fixedDryDelay = fixedCenterLag + grainSize / 2;
     ringSize = std::max(32768, fixedDryDelay + grainSize * 4);
@@ -1245,6 +1338,7 @@ void OfflinePitchEngine::reset() {
     std::fill(midiHistory.begin(), midiHistory.end(), 0.0f);
     writePos = 0;
     hopCounter = 0;
+    lastAlignedOff = 0;
     smoothedShiftSemitones = 0.0f;
     smoothedGainLin = 1.0f;
     smoothedWetMix = 0.0f;
@@ -1283,15 +1377,16 @@ float OfflinePitchEngine::sampleRingCubic(const float* ring, float index) const 
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
-int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift) const noexcept {
-    // Full-period (±11ms) phase-locked WSOLA alignment over the high-energy CORE overlap zone.
-    // Keeps shifted grains strictly in-phase across 100Hz–1050Hz vocals & -12st..+12st shifts (0.00 dB loss!).
+int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift, int preferredOff) const noexcept {
+    // Continuity-biased phase-locked WSOLA alignment:
+    // favors offsets near preferredOff so grains lock tightly to the same pitch period without ±2-period chorus jumps!
     if (maxShift <= 0) return 0;
     const int ovLen = std::min(384, grainSize / 2);
     const int ovStart = std::max(0, (grainSize / 2) - (hopSize / 2) - (ovLen / 2));
     const float halfG = static_cast<float>(grainSize) * 0.5f;
+    const float invMaxShift = 1.0f / static_cast<float>(std::max(1, maxShift));
 
-    auto scoreAt = [&](int off, int kStep) -> float {
+    auto scoreAt = [&](int off, int kStep, float& rawCorr) -> float {
         float dot = 0.0f, eA = 0.0f, eB = 0.0f;
         int validCount = 0;
         const float centerF = static_cast<float>(nominalCenter + off);
@@ -1310,33 +1405,42 @@ int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, f
             eB += candSample * candSample;
             ++validCount;
         }
-        if (validCount < 8) return -1.0f;
+        if (validCount < 8) { rawCorr = -1.0f; return -1.0f; }
         const float denom = std::sqrt(eA * eB);
-        return denom > 1.0e-8f ? dot / denom : -1.0f;
+        rawCorr = denom > 1.0e-8f ? dot / denom : -1.0f;
+        // Gentle continuity penalty prevents random octave/double-period hops during vibrato or quiet tails
+        const float distPref = static_cast<float>(std::abs(off - preferredOff)) * invMaxShift;
+        const float distZero = static_cast<float>(std::abs(off)) * invMaxShift;
+        return rawCorr - 0.08f * distPref - 0.03f * distZero;
     };
 
-    // Fast 2-stage search (coarse step 4 -> fine step 1 around winner)
-    int bestOff = 0;
-    float bestCorr = -2.0f;
+    int bestOff = std::clamp(preferredOff, -maxShift, maxShift);
+    float bestScore = -2.0f;
+    float bestRawCorr = -1.0f;
     for (int off = -maxShift; off <= maxShift; off += 4) {
-        const float corr = scoreAt(off, 4);
-        if (corr > bestCorr) {
-            bestCorr = corr;
+        float rawC = -1.0f;
+        const float sc = scoreAt(off, 4, rawC);
+        if (sc > bestScore) {
+            bestScore = sc;
+            bestRawCorr = rawC;
             bestOff = off;
         }
     }
-    if (bestCorr < -0.5f) return 0; // Previous overlap ring is still warming up — stay locked at 0
+    if (bestRawCorr < -0.5f) return (preferredOff * 3) / 4; // ring still warming up — glide smoothly
 
     const int fLo = std::max(-maxShift, bestOff - 4);
     const int fHi = std::min(maxShift, bestOff + 4);
     for (int off = fLo; off <= fHi; ++off) {
-        const float corr = scoreAt(off, 2);
-        if (corr > bestCorr) {
-            bestCorr = corr;
+        float rawC = -1.0f;
+        const float sc = scoreAt(off, 2, rawC);
+        if (sc > bestScore) {
+            bestScore = sc;
+            bestRawCorr = rawC;
             bestOff = off;
         }
     }
-    return bestCorr >= 0.20f ? bestOff : 0;
+    // Smooth hysteresis when correlation dips during consonants/transitions (never hard-snap to 0!)
+    return bestRawCorr >= 0.28f ? bestOff : (preferredOff * 3) / 4;
 }
 
 float OfflinePitchEngine::detectYin(const float* ring, int wIdx, int windowSize) {
@@ -1491,13 +1595,18 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
 
             const float clampedShift = std::clamp(smoothedShiftSemitones, -24.0f, 24.0f);
             const float pitchRatio = std::pow(2.0f, clampedShift / 12.0f);
-            const int maxAlignShift = std::min(static_cast<int>(sr * 0.011), grainSize);
+            const int maxAlignShift = std::min(static_cast<int>(sr * 0.0085), grainSize / 2);
             // Constant fixedCenterLag ensures wet grains stay sample-locked to dryDelayed at every pitchRatio!
             const int nominalCenter = (writePos - fixedCenterLag + ringSize) % ringSize;
             const int outBase = writePos;
-            const int alignedOff = (std::abs(clampedShift) >= 0.05f)
-                ? findAlignedGrainOffset(nominalCenter, outBase, pitchRatio, maxAlignShift)
-                : 0;
+            int alignedOff = 0;
+            if (std::abs(clampedShift) >= 0.02f) {
+                alignedOff = findAlignedGrainOffset(nominalCenter, outBase, pitchRatio, maxAlignShift, lastAlignedOff);
+                lastAlignedOff = alignedOff;
+            } else {
+                lastAlignedOff = (lastAlignedOff * 3) / 4;
+                alignedOff = lastAlignedOff;
+            }
             const int srcCenter = (nominalCenter + alignedOff + ringSize) % ringSize;
             const float maxSafeAhead = static_cast<float>(std::max(0, fixedCenterLag - alignedOff - 8));
             const float minSafeBehind = -static_cast<float>(std::max(0, ringSize - fixedCenterLag + alignedOff - 64));
@@ -1515,20 +1624,20 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
 
         const int readPos = writePos;
         const float nrm = normRing[static_cast<size_t>(readPos)];
-        // Smooth crossfade when WOLA norm ramps up at note entry — zero hard-switch pop or stutter!
-        const float wetValid = std::clamp(nrm / 0.5f, 0.0f, 1.0f);
+        // Smooth crossfade when WOLA norm ramps up at note entry (87.5% Hann overlap -> sum(w) = 4.0)
+        const float wetValid = std::clamp(nrm / 1.5f, 0.0f, 1.0f);
         float wet = wetValid > 0.0f
             ? (dryDelayed * (1.0f - wetValid) + (outputRing[static_cast<size_t>(readPos)] / std::max(nrm, 1.0e-4f)) * wetValid)
             : dryDelayed;
         outputRing[static_cast<size_t>(readPos)] = 0.0f;
         normRing[static_cast<size_t>(readPos)] = 0.0f;
 
-        // Symmetric gentle vocal-tract auto-compensation prevents chipmunk (+up) & boomy (-down) tone
+        // Subtle vocal-tract auto-compensation only on larger shifts so mild tuning stays 100% transparent
         float autoComp = 0.0f;
-        if (smoothedShiftSemitones < -3.5f) {
-            autoComp = std::clamp((-smoothedShiftSemitones - 3.5f) * 0.35f, 0.0f, 4.5f);
-        } else if (smoothedShiftSemitones > 2.5f) {
-            autoComp = -std::clamp((smoothedShiftSemitones - 2.5f) * 0.25f, 0.0f, 3.0f);
+        if (smoothedShiftSemitones < -4.5f) {
+            autoComp = std::clamp((-smoothedShiftSemitones - 4.5f) * 0.30f, 0.0f, 4.0f);
+        } else if (smoothedShiftSemitones > 4.0f) {
+            autoComp = -std::clamp((smoothedShiftSemitones - 4.0f) * 0.22f, 0.0f, 2.8f);
         }
         const float totalFormant = targetFormant + autoComp;
         if (std::abs(totalFormant) > 0.05f) {
