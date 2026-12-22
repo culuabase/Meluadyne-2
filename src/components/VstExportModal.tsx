@@ -4,6 +4,7 @@ import { VstExportConfig } from '../types/pitch';
 import {
   downloadJuceVstZip,
   generateJuceVstProjectFiles,
+  loadSavedPluginCode,
   loadSavedVstVersion,
 } from '../utils/vstExporter';
 
@@ -17,7 +18,7 @@ export const VstExportModal: React.FC<VstExportModalProps> = ({ open, onClose })
     pluginName: 'MeLửa-dyne',
     manufacturer: 'LocalAudio',
     manufacturerCode: 'LocA',
-    pluginCode: 'MLd1',
+    pluginCode: loadSavedPluginCode(),
     version: loadSavedVstVersion(),
     sampleRateDefault: 48000,
     includeFormant: true,
@@ -32,7 +33,11 @@ export const VstExportModal: React.FC<VstExportModalProps> = ({ open, onClose })
 
   useEffect(() => {
     if (open) {
-      setConfig((prev) => ({ ...prev, version: loadSavedVstVersion() }));
+      setConfig((prev) => ({
+        ...prev,
+        version: loadSavedVstVersion(),
+        pluginCode: loadSavedPluginCode(),
+      }));
     }
   }, [open]);
 
@@ -59,8 +64,14 @@ export const VstExportModal: React.FC<VstExportModalProps> = ({ open, onClose })
     setDownloading(true);
     try {
       const result = await downloadJuceVstZip(config);
-      setLastExport(`Đã xuất: ${result.zipName} (lần sau tự tăng lên v${result.nextVersion})`);
-      setConfig((prev) => ({ ...prev, version: result.nextVersion }));
+      setLastExport(
+        `Đã xuất: ${result.zipName} (lần sau tự tăng lên v${result.nextVersion} · ID ${result.nextPluginCode})`
+      );
+      setConfig((prev) => ({
+        ...prev,
+        version: result.nextVersion,
+        pluginCode: result.nextPluginCode,
+      }));
     } finally {
       setDownloading(false);
     }

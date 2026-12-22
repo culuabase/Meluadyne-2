@@ -1,16 +1,22 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Clock,
   Download,
+  Eye,
+  EyeOff,
+  Keyboard,
   Mic,
   PanelLeft,
   Play,
   Repeat,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Upload,
+  Volume2,
+  VolumeX,
   Waves,
 } from 'lucide-react';
 import {
@@ -19,6 +25,12 @@ import {
   VIBRATO_PRESETS,
 } from '../audio/renderer';
 import { CanvasTheme, PitchNote, ScaleType, TimeGrid, ToolMode, VibratoParams } from '../types/pitch';
+import {
+  DEFAULT_TOOL_SHORTCUTS,
+  formatShortcutKey,
+  TOOL_SHORTCUT_META,
+  ToolShortcutMap,
+} from '../types/shortcuts';
 import {
   formatCents,
   getCentsDeviation,
@@ -35,7 +47,10 @@ interface MelodyneToolbarProps {
   isPlaying: boolean;
   isRecording: boolean;
   isLooping: boolean;
+  isSolo: boolean;
   isBypassed: boolean;
+  noteAuditionEnabled: boolean;
+  showOriginalNotes: boolean;
   keyRoot: number;
   scaleType: ScaleType;
   snapToScale: boolean;
@@ -49,11 +64,15 @@ interface MelodyneToolbarProps {
   onToggleTrackList: () => void;
   onTogglePlay: () => void;
   onToggleLoop: () => void;
-  onToggleBypass: () => void;
+  onToggleSolo: () => void;
+  onSetBypass: (bypassed: boolean) => void;
+  onToggleNoteAudition: () => void;
+  onToggleOriginalNotes: () => void;
   onToggleRecord: () => void;
   onImportAudio: () => void;
   onKeyChange: (root: number) => void;
   onScaleChange: (scale: ScaleType) => void;
+  onAutoDetectKey: () => void;
   onSnapToggle: () => void;
   onBpmChange: (bpm: number) => void;
   onGridChange: (grid: TimeGrid) => void;
@@ -64,6 +83,8 @@ interface MelodyneToolbarProps {
   onBakeVibratoToDraw: (params: VibratoParams) => void;
   onExportWav: () => void;
   onOpenVstExport: () => void;
+  toolShortcuts: ToolShortcutMap;
+  onToolShortcutsChange: (next: ToolShortcutMap) => void;
 }
 
 const PRIMARY_TOOLS: Array<{ id: ToolMode; label: string; key: string }> = [
@@ -73,7 +94,7 @@ const PRIMARY_TOOLS: Array<{ id: ToolMode; label: string; key: string }> = [
   { id: 'amplitude', label: 'Amplitude Tool', key: '4' },
   { id: 'timing', label: 'Time Tool', key: '5' },
   { id: 'split', label: 'Note Separation', key: '6' },
-  { id: 'draw', label: 'Draw Line (Vovious)', key: '7' },
+  { id: 'draw', label: 'Brush Draw', key: '7' },
 ];
 
 export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
@@ -83,7 +104,10 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
   isPlaying,
   isRecording,
   isLooping,
+  isSolo,
   isBypassed,
+  noteAuditionEnabled,
+  showOriginalNotes,
   keyRoot,
   scaleType,
   snapToScale,
@@ -97,11 +121,15 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
   onToggleTrackList,
   onTogglePlay,
   onToggleLoop,
-  onToggleBypass,
+  onToggleSolo,
+  onSetBypass,
+  onToggleNoteAudition,
+  onToggleOriginalNotes,
   onToggleRecord,
   onImportAudio,
   onKeyChange,
   onScaleChange,
+  onAutoDetectKey,
   onSnapToggle,
   onBpmChange,
   onGridChange,
@@ -112,15 +140,89 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
   onBakeVibratoToDraw,
   onExportWav,
   onOpenVstExport,
+  toolShortcuts,
+  onToolShortcutsChange,
 }) => {
-  const [openMacro, setOpenMacro] = useState<'pitch' | 'time' | 'level' | 'vibrato' | null>(null);
-  const [pitchCenter, setPitchCenter] = useState(85);
-  const [pitchDrift, setPitchDrift] = useState(65);
-  const [timeQuant, setTimeQuant] = useState(75);
-  const [softBoostPct, setSoftBoostPct] = useState(50);
-  const [loudCutPct, setLoudCutPct] = useState(50);
-  const [sibilantDb, setSibilantDb] = useState(0);
-  const [vibParams, setVibParams] = useState<VibratoParams>(DEFAULT_VIBRATO_PARAMS);
+  const [macroDefaults] = useState(() => {
+    try {
+      const raw = localStorage.getItem('meluadyne_macro_prefs_v1');
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [openMacro, setOpenMacro] = useState<'pitch' | 'time' | 'level' | 'vibrato' | 'shortcuts' | null>(null);
+  const [capturingTool, setCapturingTool] = useState<ToolMode | null>(null);
+  const [bpmDraft, setBpmDraft] = useState<string>(String(bpm));
+  const [pitchCenter, setPitchCenter] = useState<number>(typeof macroDefaults.pitchCenter === 'number' ? macroDefaults.pitchCenter : 85);
+  const [pitchDrift, setPitchDrift] = useState<number>(typeof macroDefaults.pitchDrift === 'number' ? macroDefaults.pitchDrift : 65);
+  const [timeQuant, setTimeQuant] = useState<number>(typeof macroDefaults.timeQuant === 'number' ? macroDefaults.timeQuant : 75);
+  const [softBoostPct, setSoftBoostPct] = useState<number>(typeof macroDefaults.softBoostPct === 'number' ? macroDefaults.softBoostPct : 50);
+  const [loudCutPct, setLoudCutPct] = useState<number>(typeof macroDefaults.loudCutPct === 'number' ? macroDefaults.loudCutPct : 50);
+  const [sibilantDb, setSibilantDb] = useState<number>(typeof macroDefaults.sibilantDb === 'number' ? macroDefaults.sibilantDb : 0);
+  const [vibParams, setVibParams] = useState<VibratoParams>(() => {
+    const saved = macroDefaults.vibParams;
+    if (saved && typeof saved === 'object') {
+      return { ...DEFAULT_VIBRATO_PARAMS, ...(saved as Partial<VibratoParams>) };
+    }
+    return DEFAULT_VIBRATO_PARAMS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'meluadyne_macro_prefs_v1',
+        JSON.stringify({
+          pitchCenter,
+          pitchDrift,
+          timeQuant,
+          softBoostPct,
+          loudCutPct,
+          sibilantDb,
+          vibParams,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [loudCutPct, pitchCenter, pitchDrift, sibilantDb, softBoostPct, timeQuant, vibParams]);
+
+  useEffect(() => {
+    setBpmDraft(String(bpm));
+  }, [bpm]);
+
+  useEffect(() => {
+    if (!openMacro) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setCapturingTool(null);
+        setOpenMacro(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (capturingTool) {
+          setCapturingTool(null);
+        } else {
+          setOpenMacro(null);
+        }
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [capturingTool, openMacro]);
+
+  const commitBpmDraft = () => {
+    const parsed = Number(bpmDraft);
+    const clamped = Number.isFinite(parsed) ? Math.max(40, Math.min(240, Math.round(parsed))) : bpm;
+    setBpmDraft(String(clamped));
+    if (clamped !== bpm) onBpmChange(clamped);
+  };
 
   const isClassic = canvasTheme === 'classic';
   const scopeLabel = selectedNotes.length > 0 ? `${selectedNotes.length} nốt` : `Tất cả (${totalNotes})`;
@@ -152,6 +254,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
 
   return (
     <div
+      ref={toolbarRef}
       className={`relative h-[42px] px-2.5 flex items-center justify-between gap-2 border-b select-none transition-colors ${
         isClassic
           ? 'bg-[#d0d2d7] border-[#a5a8b0] text-[#1c1f24]'
@@ -190,7 +293,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           <Mic className="w-3.5 h-3.5" />
         </button>
 
-        {/* Key / Scale Box (matches "D Major" in screenshot!) */}
+        {/* Key / Scale Box + Auto Detect button */}
         <div
           className={`flex items-center h-[26px] rounded-[2px] border overflow-hidden ${
             isClassic ? 'border-[#9fa3ab] bg-[#dcdde1]' : 'border-[#2f3440] bg-[#14161a]'
@@ -212,7 +315,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
             aria-label="Thang âm"
             value={scaleType}
             onChange={(e) => onScaleChange(e.target.value as ScaleType)}
-            className="h-full bg-transparent pr-1.5 text-[11.5px] focus:outline-none cursor-pointer max-w-[92px]"
+            className="h-full bg-transparent pr-1.5 text-[11.5px] focus:outline-none cursor-pointer max-w-[82px]"
           >
             {Object.entries(SCALE_DEFINITIONS).map(([k, def]) => (
               <option key={k} value={k} className="text-black bg-white">
@@ -220,6 +323,19 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
               </option>
             ))}
           </select>
+          <button
+            onClick={onAutoDetectKey}
+            disabled={totalNotes === 0}
+            title="Tự nhận diện Tone & Scale từ bài hát (vẫn có thể chỉnh tay)"
+            className={`h-full px-1.5 border-l flex items-center gap-0.5 text-[10px] font-semibold transition-colors disabled:opacity-40 ${
+              isClassic
+                ? 'border-[#a7aab2] bg-[#e6e8ec] text-[#c9591d] hover:bg-white'
+                : 'border-[#2f3440] bg-[#1e2128] text-[#f39a54] hover:bg-[#2a2f3a]'
+            }`}
+          >
+            <Sparkles className="w-2.5 h-2.5" />
+            <span>Auto</span>
+          </button>
         </div>
 
         {/* BPM + Grid Box (matches "120" in screenshot!) */}
@@ -233,8 +349,25 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
             type="number"
             min={40}
             max={240}
-            value={bpm}
-            onChange={(e) => onBpmChange(Math.max(40, Math.min(240, Number(e.target.value) || 120)))}
+            value={bpmDraft}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setBpmDraft(raw);
+              const parsed = Number(raw);
+              if (raw.trim() !== '' && Number.isFinite(parsed) && parsed >= 40 && parsed <= 240) {
+                onBpmChange(Math.round(parsed));
+              }
+            }}
+            onBlur={commitBpmDraft}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                commitBpmDraft();
+                (e.currentTarget as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                setBpmDraft(String(bpm));
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
             className="h-full w-11 bg-transparent text-center font-mono text-[11.5px] tabular-nums focus:outline-none"
           />
           <select
@@ -262,7 +395,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           }`}
         >
           <button
-            onClick={onToggleBypass}
+            onClick={() => onSetBypass(false)}
             title="Chỉnh sửa (Tuned)"
             className={`h-full px-2 flex items-center justify-center ${
               !isBypassed ? 'bg-white shadow-[inset_0_0_0_1px_#b56534]' : 'opacity-60 hover:opacity-100'
@@ -274,7 +407,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
             </svg>
           </button>
           <button
-            onClick={onToggleBypass}
+            onClick={() => onSetBypass(true)}
             title="Nghe bản gốc (Original Bypass)"
             className={`h-full px-2 border-l flex items-center justify-center ${
               isClassic ? 'border-[#b6b9c1]' : 'border-[#2f3440]'
@@ -295,6 +428,58 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           </button>
         </div>
 
+        {/* Toggle hold-to-audition sound when pressing notes + explicit label */}
+        <button
+          onClick={onToggleNoteAudition}
+          title={
+            noteAuditionEnabled
+              ? 'Tiếng khi nhấn nốt: ĐANG BẬT (nhấn giữ nốt để nghe, buông ra tắt ngay)'
+              : 'Tiếng khi nhấn nốt: ĐANG TẮT'
+          }
+          className={`h-[26px] px-1.5 flex items-center gap-1 rounded-[2px] border shrink-0 text-[10.5px] font-medium whitespace-nowrap transition-colors ${
+            noteAuditionEnabled
+              ? isClassic
+                ? 'border-[#b56534] bg-white text-[#c9591d]'
+                : 'border-[#e67e32] bg-[#2a231c] text-[#f39a54]'
+              : isClassic
+                ? 'border-[#a7aab2] bg-[#dcdee2] text-[#6d7380] hover:bg-[#e8eaee]'
+                : 'border-[#2e333e] bg-[#20232a] text-[#6c7382] hover:bg-[#2a2e38]'
+          }`}
+        >
+          {noteAuditionEnabled ? (
+            <Volume2 className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <VolumeX className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span className="hidden lg:inline">Tiếng khi nhấn nốt</span>
+        </button>
+
+        {/* Toggle visibility of gray original reference notes */}
+        <button
+          onClick={onToggleOriginalNotes}
+          title={
+            showOriginalNotes
+              ? 'Hiển thị nốt gốc màu xám: ĐANG BẬT'
+              : 'Hiển thị nốt gốc màu xám: ĐANG TẮT'
+          }
+          className={`h-[26px] px-1.5 flex items-center gap-1 rounded-[2px] border shrink-0 text-[10.5px] font-medium whitespace-nowrap transition-colors ${
+            showOriginalNotes
+              ? isClassic
+                ? 'border-[#6d7482] bg-white text-[#22252b]'
+                : 'border-[#6b7385] bg-[#292d36] text-[#e6e8ec]'
+              : isClassic
+                ? 'border-[#a7aab2] bg-[#dcdee2] text-[#757c8a] hover:bg-[#e8eaee]'
+                : 'border-[#2e333e] bg-[#20232a] text-[#6c7382] hover:bg-[#2a2e38]'
+          }`}
+        >
+          {showOriginalNotes ? (
+            <Eye className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span className="hidden 2xl:inline">Nốt gốc</span>
+        </button>
+
         {/* Classic 6-Tool Beveled Melodyne Strip (exact look from screenshot!) */}
         <div
           className={`flex items-center h-[26px] rounded-[2px] border overflow-hidden ${
@@ -308,7 +493,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
               <button
                 key={item.id}
                 onClick={() => onToolChange(item.id)}
-                title={`${item.label} (${item.key})`}
+                title={`${item.label} (${formatShortcutKey(toolShortcuts[item.id])})`}
                 className={`h-full w-[27px] flex items-center justify-center shrink-0 transition-colors ${
                   idx > 0 ? (isClassic ? 'border-l border-[#abafb7]' : 'border-l border-[#343946]') : ''
                 } ${
@@ -411,6 +596,21 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           >
             <Repeat className="w-3 h-3" />
           </button>
+          <button
+            onClick={onToggleSolo}
+            title={isSolo ? 'Solo Vocal: ĐANG BẬT (phát riêng giọng hát)' : 'Solo Vocal: ĐANG TẮT (phát chung)'}
+            className={`h-full px-2 border-l text-[10.5px] font-bold transition-colors ${
+              isClassic ? 'border-[#b5b8c0]' : 'border-[#2f3440]'
+            } ${
+              isSolo
+                ? 'bg-[#e67e32] text-white'
+                : isClassic
+                  ? 'text-[#3c424d] hover:bg-white'
+                  : 'text-[#cfd4de] hover:bg-[#232730]'
+            }`}
+          >
+            S
+          </button>
         </div>
 
         <button
@@ -428,6 +628,17 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
         </button>
 
         {installButton}
+
+        <button
+          onClick={() => {
+            setCapturingTool(null);
+            setOpenMacro(openMacro === 'shortcuts' ? null : 'shortcuts');
+          }}
+          title="Cài đặt phím tắt công cụ (Shortcuts)"
+          className={iconBtnCls(openMacro === 'shortcuts')}
+        >
+          <Keyboard className="w-3.5 h-3.5" />
+        </button>
 
         <button
           onClick={onOpenVstExport}
@@ -774,6 +985,86 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           </div>
         );
       })()}
+      {openMacro === 'shortcuts' && (
+        <div
+          className="absolute right-2.5 top-full mt-1.5 z-50 w-[310px] rounded-[3px] border border-[#3c414d] bg-[#1e2026] p-3.5 shadow-2xl space-y-2.5 text-[#e6e8ec]"
+          onKeyDown={(e) => {
+            if (!capturingTool) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+              setCapturingTool(null);
+              return;
+            }
+            if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+              const pressed = e.key.toLowerCase();
+              const prevKey = toolShortcuts[capturingTool];
+              const next: ToolShortcutMap = { ...toolShortcuts };
+              // Swap key cleanly if already assigned to another tool
+              for (const item of TOOL_SHORTCUT_META) {
+                if (item.id !== capturingTool && next[item.id] === pressed) {
+                  next[item.id] = prevKey;
+                }
+              }
+              next[capturingTool] = pressed;
+              onToolShortcutsChange(next);
+              setCapturingTool(null);
+            }
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-white flex items-center gap-1.5">
+              <Keyboard className="w-3.5 h-3.5 text-[#e67e32]" />
+              Phím tắt công cụ (Shortcuts)
+            </h3>
+            <span className="text-[10.5px] text-[#8b92a1]">Bấm ô để gán</span>
+          </div>
+          <div className="max-h-[310px] overflow-y-auto space-y-1 pr-0.5">
+            {TOOL_SHORTCUT_META.map((item) => {
+              const isCap = capturingTool === item.id;
+              return (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between rounded-[2px] border border-[#2d323e] bg-[#252831] px-2.5 py-1.5 text-[11px]"
+                >
+                  <span className="text-[#cfd4de] truncate pr-2">{item.label}</span>
+                  <button
+                    autoFocus={isCap}
+                    onClick={() => setCapturingTool(isCap ? null : item.id)}
+                    className={`min-w-[54px] h-[22px] px-2 rounded-[2px] font-mono text-[10.5px] font-semibold transition-colors ${
+                      isCap
+                        ? 'bg-[#e67e32] text-[#131417] border border-[#f59f56]'
+                        : 'bg-[#191b20] text-white border border-[#3e4454] hover:border-[#e67e32]'
+                    }`}
+                  >
+                    {isCap ? 'Phím...' : formatShortcutKey(toolShortcuts[item.id])}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex items-center justify-between pt-1.5 border-t border-[#2d323e]">
+            <button
+              onClick={() => {
+                onToolShortcutsChange({ ...DEFAULT_TOOL_SHORTCUTS });
+                setCapturingTool(null);
+              }}
+              className="px-2.5 py-1 rounded-[2px] border border-[#444a5a] bg-[#282c36] text-[10.5px] text-[#cfd4de] hover:border-white"
+            >
+              Mặc định
+            </button>
+            <button
+              onClick={() => {
+                setCapturingTool(null);
+                setOpenMacro(null);
+              }}
+              className="px-3 py-1 rounded-[2px] bg-[#e67e32] text-[#131417] text-[11px] font-semibold hover:bg-[#f09045]"
+            >
+              Đóng
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

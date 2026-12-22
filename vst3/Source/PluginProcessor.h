@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <JuceHeader.h>
 #include "PitchEngine.h"
 #include "AraDocument.h"
@@ -21,7 +22,7 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.05; }
+    double getTailLengthSeconds() const override { return 0.08; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -36,6 +37,11 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
     toneblob::OfflinePitchEngine pitchEngine;
+
+    std::atomic<bool> editorBypassed { false };
+    std::atomic<bool> editorSnapToScale { true };
+    std::atomic<bool> editorDarkMode { false };
+    std::atomic<int> algorithmMode { 0 }; // 0=Melodic, 1=Universal, 2=Percussive
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();

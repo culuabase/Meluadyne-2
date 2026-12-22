@@ -28,11 +28,13 @@ toneblob::PitchParams ToneBlobAudioProcessor::readPitchParams() const noexcept {
     p.formantShift = *apvts.getRawParameterValue("formant");
     p.retuneMs = *apvts.getRawParameterValue("retune");
     p.mix = *apvts.getRawParameterValue("mix") / 100.0f;
+    p.bypassed = editorBypassed.load(std::memory_order_relaxed);
     return p;
 }
 
 void ToneBlobAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     pitchEngine.prepare(sampleRate, samplesPerBlock);
+    setLatencySamples(pitchEngine.getLatencySamples());
     prepareToPlayForARA(sampleRate, samplesPerBlock, getMainBusNumOutputChannels(), getProcessingPrecision());
 }
 
@@ -77,6 +79,9 @@ juce::AudioProcessorEditor* ToneBlobAudioProcessor::createEditor() {
 
 void ToneBlobAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
     auto state = apvts.copyState();
+    state.setProperty("editorBypassed", editorBypassed.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("editorSnapToScale", editorSnapToScale.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("editorDarkMode", editorDarkMode.load(std::memory_order_relaxed), nullptr);
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     copyXmlToBinary(*xml, destData);
 }
@@ -84,7 +89,11 @@ void ToneBlobAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
 void ToneBlobAudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType())) {
-        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+        auto vt = juce::ValueTree::fromXml(*xmlState);
+        editorBypassed.store(static_cast<bool>(vt.getProperty("editorBypassed", false)), std::memory_order_relaxed);
+        editorSnapToScale.store(static_cast<bool>(vt.getProperty("editorSnapToScale", true)), std::memory_order_relaxed);
+        editorDarkMode.store(static_cast<bool>(vt.getProperty("editorDarkMode", false)), std::memory_order_relaxed);
+        apvts.replaceState(vt);
     }
 }
 

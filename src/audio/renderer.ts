@@ -152,23 +152,21 @@ export function evaluateCustomCurveOffset(
 export function bakeVibratoToCurveNodes(note: PitchNote, vibrato: VibratoParams): CustomCurveNode[] {
   const onset = clamp(vibrato.onsetPct / 100, 0, 0.88);
   const tempNote = { id: note.id, start: note.start, end: note.end, vibrato };
-  const noteDur = Math.max(0.15, note.end - note.start);
-  const spanSec = noteDur * (1 - onset);
-  const halfCycles = Math.max(2, Math.min(24, Math.round(spanSec * vibrato.rateHz * 2)));
-
-  const nodes: CustomCurveNode[] = [{ t: onset, offset: 0 }];
-  // Place nodes at alternating peaks & troughs just like Vovious!
-  for (let i = 1; i <= halfCycles; i++) {
-    const frac = i / (halfCycles + 0.3);
-    const t = clamp(onset + frac * (1 - onset), onset + 0.01, 0.99);
-    const rawOffset = evaluateTailVibratoOffset(tempNote, t);
-    // Keep nodes cleanly aligned to turning points
-    nodes.push({ t, offset: Number(rawOffset.toFixed(3)) });
+  const raw: CustomCurveNode[] = [{ t: 0, offset: 0 }];
+  if (onset > 0.14) {
+    raw.push({ t: Number((onset * 0.5).toFixed(4)), offset: 0 });
   }
-  // Anchor end tail
-  const endOffset = evaluateTailVibratoOffset(tempNote, 0.995);
-  nodes.push({ t: 0.995, offset: Number(endOffset.toFixed(3)) });
-  return nodes;
+  raw.push({ t: Number(onset.toFixed(4)), offset: 0 });
+
+  const samples = 72;
+  for (let i = 1; i <= samples; i++) {
+    const u = i / samples;
+    const t = clamp(onset + (1 - onset) * u, 0, 1);
+    const rawOffset = clamp(evaluateTailVibratoOffset(tempNote, t), -6, 6);
+    raw.push({ t: Number(t.toFixed(4)), offset: Number(rawOffset.toFixed(3)) });
+  }
+  const simplified = simplifyFreehandCurveToNodes(raw);
+  return simplified.length >= 2 ? simplified : [{ t: onset, offset: 0 }, { t: 1, offset: 0 }];
 }
 
 /**
@@ -177,47 +175,112 @@ export function bakeVibratoToCurveNodes(note: PitchNote, vibrato: VibratoParams)
 export function simplifyFreehandCurveToNodes(
   rawPoints: CustomCurveNode[]
 ): CustomCurveNode[] {
-  if (rawPoints.length <= 2) return rawPoints;
-  // Sort by time and keep strictly increasing t
-  const sorted = [...rawPoints].sort((a, b) => a.t - b.t);
+  if (rawPoints.length === 0) return [];
+  // Always sort by time & clamp cleanly even for 1–3 point curves (fixes right-to-left 2-point drags!)
+  const sorted = [...rawPoints]
+    .map((p) => ({
+      t: Number(clamp(p.t, 0, 1).toFixed(4)),
+      offset: Number(clamp(p.offset, -6, 6).toFixed(3)),
+    }))
+    .sort((a, b) => a.t - b.t);
+  if (sorted.length <= 2) return sorted;
+
   const dedup: CustomCurveNode[] = [sorted[0]];
   for (let i = 1; i < sorted.length; i++) {
     const prev = dedup[dedup.length - 1];
-    if (sorted[i].t - prev.t >= 0.008) {
+    if (sorted[i].t - prev.t >= 0.012) {
       dedup.push(sorted[i]);
     }
   }
   if (dedup.length <= 3) return dedup;
 
-  // Preserve endpoints + local extrema (peaks/troughs) + evenly spaced pivots on long flat segments
-  const result: CustomCurveNode[] = [dedup[0]];
-  for (let i = 1; i < dedup.length - 1; i++) {
-    const prev = dedup[i - 1];
-    const curr = dedup[i];
-    const next = dedup[i + 1];
-    const lastKept = result[result.length - 1];
-    const d1 = curr.offset - prev.offset;
-    const d2 = next.offset - curr.offset;
-    const isExtremum = (d1 >= 0 && d2 < 0) || (d1 <= 0 && d2 > 0);
-    const sharpEnough =
-      Math.abs(curr.offset - lastKept.offset) >= 0.07 ||
-      curr.t - lastKept.t >= 0.065;
+  // Light 3-tap denoising so mouse tremor does not spawn cluttered fake nodes
+  const smooth: CustomCurveNode[] = dedup.map((pt, i) => {
+    if (i === 0 || i === dedup.length - 1) return { t: clamp(pt.t, 0, 1), offset: clamp(pt.offset, -6, 6) };
+    const off = 0.22 * dedup[i - 1].offset + 0.56 * pt.offset + 0.22 * dedup[i + 1].offset;
+    return { t: clamp(pt.t, 0, 1), offset: clamp(off, -6, 6) };
+  });
 
-    if ((isExtremum && sharpEnough) || curr.t - lastKept.t >= 0.14) {
+  // Ramer-Douglas-Peucker in perceptual (t, offset * 0.35) space -> keeps true peaks/troughs cleanly!
+  const yScale = 0.35;
+  const keep = new Array<boolean>(smooth.length).fill(false);
+  keep[0] = true;
+  keep[smooth.length - 1] = true;
+
+  const rdp = (lo: number, hi: number, eps: number) => {
+    if (hi <= lo + 1) return;
+    const ax = smooth[lo].t;
+    const ay = smooth[lo].offset * yScale;
+    const bx = smooth[hi].t;
+    const by = smooth[hi].offset * yScale;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let bestDist = -1;
+    let bestIdx = -1;
+    for (let i = lo + 1; i < hi; i++) {
+      const px = smooth[i].t;
+      const py = smooth[i].offset * yScale;
+      let dist: number;
+      if (lenSq < 1e-9) {
+        dist = Math.hypot(px - ax, py - ay);
+      } else {
+        const proj = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+        dist = Math.hypot(px - (ax + proj * dx), py - (ay + proj * dy));
+      }
+      if (dist > bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1 && bestDist > eps) {
+      keep[bestIdx] = true;
+      rdp(lo, bestIdx, eps);
+      rdp(bestIdx, hi, eps);
+    }
+  };
+
+  let eps = 0.036;
+  rdp(0, smooth.length - 1, eps);
+
+  // Also preserve distinct local extrema (peaks & troughs >= 14¢) for accurate Vovious vibrato/scoop control
+  for (let i = 1; i < smooth.length - 1; i++) {
+    const prev = smooth[i - 1].offset;
+    const curr = smooth[i].offset;
+    const next = smooth[i + 1].offset;
+    const isPeak = curr > prev && curr >= next;
+    const isValley = curr < prev && curr <= next;
+    if (isPeak || isValley) {
+      const prominence = Math.min(Math.abs(curr - prev), Math.abs(curr - next));
+      if (prominence >= 0.14) keep[i] = true;
+    }
+  }
+
+  let indices = smooth.map((_, i) => i).filter((i) => keep[i]);
+
+  // If stroke is very busy/long, tighten eps so it stays sparse and easy to drag like Vovious
+  if (indices.length > 18) {
+    keep.fill(false);
+    keep[0] = true;
+    keep[smooth.length - 1] = true;
+    eps = 0.07;
+    rdp(0, smooth.length - 1, eps);
+    indices = smooth.map((_, i) => i).filter((i) => keep[i]);
+  }
+
+  // Enforce clean horizontal separation between inner circle handles
+  const result: CustomCurveNode[] = [];
+  for (let k = 0; k < indices.length; k++) {
+    const pt = smooth[indices[k]];
+    const isEnd = k === indices.length - 1;
+    if (result.length === 0 || isEnd || pt.t - result[result.length - 1].t >= 0.032) {
       result.push({
-        t: clamp(curr.t, 0, 1),
-        offset: Number(clamp(curr.offset, -4, 4).toFixed(3)),
+        t: Number(clamp(pt.t, 0, 1).toFixed(4)),
+        offset: Number(clamp(pt.offset, -6, 6).toFixed(3)),
       });
     }
   }
-  const endPt = dedup[dedup.length - 1];
-  if (endPt.t - result[result.length - 1].t > 0.01) {
-    result.push({
-      t: clamp(endPt.t, 0, 1),
-      offset: Number(clamp(endPt.offset, -4, 4).toFixed(3)),
-    });
-  }
-  return result.slice(0, 32);
+  return result.slice(0, 16);
 }
 
 /**
@@ -234,7 +297,7 @@ function evaluateBoundaryGlideSemitones(
 
   // Incoming transition from previous adjacent note (controlled by note.transitionSmoothPct)
   if (prevNote && note.start - prevNote.end <= 0.28) {
-    const smoothPct = clamp(note.transitionSmoothPct ?? 50, 0, 100);
+    const smoothPct = clamp(note.transitionSmoothPct ?? 20, 0, 100);
     if (smoothPct > 1) {
       const span = 0.04 + (smoothPct / 100) * 0.34; // up to 38% of note onset
       if (tNorm < span) {
@@ -248,7 +311,7 @@ function evaluateBoundaryGlideSemitones(
 
   // Outgoing transition into next adjacent note (controlled by nextNote.transitionSmoothPct)
   if (nextNote && nextNote.start - note.end <= 0.28) {
-    const smoothPct = clamp(nextNote.transitionSmoothPct ?? 50, 0, 100);
+    const smoothPct = clamp(nextNote.transitionSmoothPct ?? 20, 0, 100);
     if (smoothPct > 1) {
       const span = 0.04 + (smoothPct / 100) * 0.34; // up to 38% of note tail
       if (tNorm > 1 - span) {
@@ -497,6 +560,7 @@ function refineLocalPeriod(
 
   let bestLag = Math.round(priorPeriod);
   let bestScore = -1;
+  const scoreBuf = new Float32Array(pHi - pLo + 1);
   const stride = winLen > 300 ? 2 : 1;
 
   for (let lag = pLo; lag <= pHi; lag++) {
@@ -515,14 +579,28 @@ function refineLocalPeriod(
     // Slight Gaussian prior preference keeps lag from jumping to sub-harmonics
     const rel = (lag - priorPeriod) / priorPeriod;
     const score = corr * (1 - 0.14 * rel * rel);
+    scoreBuf[lag - pLo] = score;
     if (score > bestScore) {
       bestScore = score;
       bestLag = lag;
     }
   }
 
+  // Parabolic sub-sample lag refinement removes cyclic pitch stepping on sustained vowels
+  let refinedLag = bestLag;
+  const idx = bestLag - pLo;
+  if (idx > 0 && idx < scoreBuf.length - 1) {
+    const s0 = scoreBuf[idx - 1];
+    const s1 = scoreBuf[idx];
+    const s2 = scoreBuf[idx + 1];
+    const denom = 2 * (2 * s1 - s0 - s2);
+    if (Math.abs(denom) > 1e-6) {
+      refinedLag = bestLag + clamp((s2 - s0) / denom, -0.5, 0.5);
+    }
+  }
+
   return {
-    period: clamp(bestLag, minPeriod, maxPeriod),
+    period: clamp(refinedLag, minPeriod, maxPeriod),
     clarity: clamp(bestScore, 0, 1),
   };
 }
@@ -794,13 +872,20 @@ export function renderEditedAudioBuffer(
     }
     avgShift /= probeSteps + 1;
 
+    const hasCustomCurve = Boolean(note.customCurve && note.customCurve.length >= 2);
+    const attackPct = note.attackPct ?? 100;
     const isUneditedTiming = Math.abs(noteOutLen - origLen) <= 2 && Math.abs(outStartIdx - origStartIdx) <= 2;
     const isUneditedPitch = maxAbsShift < 0.008 && Math.abs(note.formantShift) < 0.05;
 
     const localBuf = new Float32Array(noteOutLen);
     let avgInGrainRate = 1.0;
 
-    if (isUneditedTiming && isUneditedPitch && !note.customCurve && (!note.vibrato || !note.vibrato.enabled)) {
+    if (
+      isUneditedTiming &&
+      isUneditedPitch &&
+      !hasCustomCurve &&
+      (!note.vibrato || !note.vibrato.enabled)
+    ) {
       // Bit-exact zero-distortion pass-through for untouched notes
       for (let i = 0; i < noteOutLen; i++) {
         const sIdx = origStartIdx + i;
@@ -824,8 +909,8 @@ export function renderEditedAudioBuffer(
           while (synPos < noteOutLen) {
             const tNorm = noteOutLen > 1 ? clamp(synPos / (noteOutLen - 1), 0, 1) : 0;
             const rawShift = evaluateNotePitchOffset(note, tNorm, prevNote, nextNote);
-            // Smooth rapid frame-to-frame pitch jitter gently so extreme shifts stay silky
-            const semitoneShift = clamp(lastShift * 0.2 + rawShift * 0.8, -24, 24);
+            // Smooth rapid frame-to-frame pitch jitter gently so shifts stay silky without stepping/stutter
+            const semitoneShift = clamp(lastShift * 0.28 + rawShift * 0.72, -24, 24);
             lastShift = semitoneShift;
             const pitchRatio = Math.pow(2, semitoneShift / 12);
 
@@ -848,10 +933,9 @@ export function renderEditedAudioBuffer(
               halfWin = clamp(T0 * overlapTrim, T_syn * 1.04, T0 * 1.06);
             } else {
               // Downward shift: keep Hann window covering T_syn (zero amplitude gaps / buzz),
-              // while capping inGrainRate <= 1.19 * pitchRatio so the neighbor original glottal
-              // pulse is fully attenuated by the Hann tail (eliminates ghost pitch & gravelly flutter!).
-              inGrainRate = clamp(1.19 * pitchRatio, 0.5, 1.0);
-              halfWin = T_syn * 1.04;
+              // while capping inGrainRate <= 1.12 * pitchRatio to eliminate ghost pitch & flutter.
+              inGrainRate = clamp(1.12 * pitchRatio, 0.48, 1.0);
+              halfWin = T_syn * 1.05;
             }
 
             rateSum += inGrainRate;
@@ -914,11 +998,13 @@ export function renderEditedAudioBuffer(
       }
     }
 
-    // Smooth raised-cosine crossfade envelope + subtle natural vibrato amplitude swell
+    // Smooth raised-cosine crossfade envelope (min 4ms) prevents boundary clicks/stutter
     const fadeSamples = Math.max(
-      16,
+      Math.round(sr * 0.004),
       Math.min(Math.floor(noteOutLen * 0.25), Math.round((note.transitionMs / 1000) * sr))
     );
+    const applyAttackShape = Math.abs(attackPct - 100) >= 6;
+    const attackSamples = Math.round(sr * 0.045);
     for (let i = 0; i < noteOutLen; i++) {
       let env = 1;
       if (i < fadeSamples) {
@@ -926,17 +1012,23 @@ export function renderEditedAudioBuffer(
       } else if (i > noteOutLen - fadeSamples) {
         env = 0.5 * (1 - Math.cos((Math.PI * (noteOutLen - i)) / fadeSamples));
       }
+      let attackGain = 1;
+      if (applyAttackShape && i < attackSamples) {
+        const atkEnv = 1 - i / attackSamples;
+        const atkDb = ((attackPct - 100) / 100) * 6 * atkEnv * atkEnv;
+        attackGain = dbToLinear(atkDb);
+      }
       const tNorm = noteOutLen > 1 ? i / (noteOutLen - 1) : 0;
-      const vibAmp = !note.isSibilant && !note.customCurve ? evaluateVibratoAmpMod(note, tNorm) : 1;
-      out[outStartIdx + i] += localBuf[i] * linearGain * env * vibAmp;
+      const vibAmp = !note.isSibilant && !hasCustomCurve ? evaluateVibratoAmpMod(note, tNorm) : 1;
+      out[outStartIdx + i] += localBuf[i] * linearGain * attackGain * env * vibAmp;
     }
   }
 
-  // Gentle soft limiter to avoid digital clipping after positive note gain boosts
+  // Gentle soft-knee tanh ceiling limiter to prevent digital clipping after boosts
   for (let i = 0; i < outLen; i++) {
     const x = out[i];
-    if (x > 0.96) out[i] = 0.96 + 0.04 * Math.tanh((x - 0.96) / 0.04);
-    else if (x < -0.96) out[i] = -0.96 + 0.04 * Math.tanh((x + 0.96) / 0.04);
+    if (x > 0.94) out[i] = 0.94 + 0.06 * Math.tanh((x - 0.94) / 0.06);
+    else if (x < -0.94) out[i] = -0.94 + 0.06 * Math.tanh((x + 0.94) / 0.06);
   }
 
   return outBuffer;
@@ -1047,3 +1139,74 @@ export function playReferenceTone(
   osc.stop(now + durationSec + 0.02);
   sub.stop(now + durationSec + 0.02);
 }
+
+export interface SustainedToneHandle {
+  setMidi: (midi: number) => void;
+  stop: () => void;
+}
+
+/**
+ * Starts a warm sustained reference tone that plays while the user holds a note
+ * and cuts cleanly on release.
+ */
+export function startSustainedReferenceTone(
+  ctx: AudioContext,
+  midi: number,
+  volume = 0.14
+): SustainedToneHandle {
+  const now = ctx.currentTime;
+  const freq = 440 * Math.pow(2, (midi - 69) / 12);
+  const osc = ctx.createOscillator();
+  const sub = ctx.createOscillator();
+  const subGain = ctx.createGain();
+  const filter = ctx.createBiquadFilter();
+  const gain = ctx.createGain();
+
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(freq, now);
+  sub.type = 'sine';
+  sub.frequency.setValueAtTime(freq * 2, now);
+  subGain.gain.value = 0.22;
+
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(Math.min(2800, freq * 5), now);
+
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(volume, now + 0.02);
+
+  osc.connect(filter);
+  sub.connect(subGain);
+  subGain.connect(filter);
+  filter.connect(gain);
+  gain.connect(ctx.destination);
+
+  osc.start(now);
+  sub.start(now);
+
+  let stopped = false;
+  return {
+    setMidi: (nextMidi: number) => {
+      if (stopped) return;
+      const t = ctx.currentTime;
+      const f = 440 * Math.pow(2, (nextMidi - 69) / 12);
+      osc.frequency.setTargetAtTime(f, t, 0.015);
+      sub.frequency.setTargetAtTime(f * 2, t, 0.015);
+      filter.frequency.setTargetAtTime(Math.min(2800, f * 5), t, 0.02);
+    },
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      const t = ctx.currentTime;
+      try {
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), t);
+        gain.gain.linearRampToValueAtTime(0.0001, t + 0.025);
+        osc.stop(t + 0.03);
+        sub.stop(t + 0.03);
+      } catch {
+        // Already stopped
+      }
+    },
+  };
+}
+

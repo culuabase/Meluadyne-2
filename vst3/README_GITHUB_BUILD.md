@@ -1,40 +1,23 @@
-# Hướng dẫn build MeLửa-dyne (ARA2 VST3 cho Cubase) trên GitHub
+# Hướng dẫn build MeLửa-dyne v1.2.6 (ARA2 VST3 cho Cubase) trên GitHub
 
-Bạn **KHÔNG cần cài Visual Studio 2022 hay Xcode** trên máy tính! File `.github/workflows/build-ara-vst3.yml` đã được cấu hình sẵn để **GitHub Actions tự động biên dịch ra file `.vst3` cho cả Windows lẫn macOS miễn phí**.
+Mỗi bản update sẽ **tự động đổi tên cả thư mục `.vst3` lẫn file `.zip` artifact theo version** (bản này là `MeLuadyne_v1.2.6_ARA2_VST3_Windows_x64.zip` và bên trong là `MeLuadyne_v1.2.6.vst3`), giúp không bị trùng tên hay ghi đè/xóa mất bản cũ.
 
-## Các bước build trên GitHub (chỉ mất ~5 phút)
+## Có gì mới ở v1.2.6
+- **Đảo lại chiều Zoom trái/phải (Web & VST3)**: kéo sang phải để phóng to (zoom IN), kéo sang trái để thu nhỏ (zoom OUT). Áp dụng cả công cụ kính lúp lẫn tay cầm góc dưới phải (Web).
+- **Nhấn giữ nốt để nghe thử + nhãn rõ ràng `Tiếng khi nhấn nốt` (Web & VST3)**: nhấn giữ khoảng ~115–125ms mới phát tiếng, buông chuột tắt ngay lập tức.
+- **Nút bật/tắt hiển thị nốt gốc màu xám (`Nốt gốc`) (Web & VST3)**, tự lưu trạng thái offline.
+- **Đường vàng smooth chuyển nốt** chỉ kích hoạt khi rê chuột vào đoạn giữa 2 nốt (`30%–70%`), không còn ăn ở đầu/đuôi đường vàng tránh bấm nhầm.
+- **Tự nhận diện Tone & Scale (Krumhansl-Schmuckler) + nút `Auto`** sau khi phân tích vocal, vẫn giữ đầy đủ chọn tay Key/Scale.
+- **Logo `MeLửa-dyne studio` mới**: nổi bật chữ **`Lửa`** với biểu tượng ngọn lửa và chuyển sắc vàng–cam–đỏ.
+- **Tự động lưu cài đặt công cụ & tùy chọn** qua lần mở sau (`localStorage` trên Web; `PropertiesFile` trên VST3).
+- **Time Tool kéo dài/co ngắn biên nốt**: tự đẩy/rút ngắn duy nhất nốt kế bên (không xô lệch cả line).
+- **Công cụ cắt (Split) giờ có thể gộp lại**: rê vào đường nối giữa 2 nốt liền kề sẽ hiện nhãn **`Gộp`**, bấm hoặc nháy đúp để nhập thành 1 nốt.
+- **Đổi `PLUGIN_CODE` thành `ML27` & `BUNDLE_ID` riêng (`v126`)** để cài song song với các bản trước mà không bị đè.
 
-### Bước 1: Tạo Repository mới trên GitHub
-1. Vào [github.com/new](https://github.com/new).
-2. Đặt tên repo (ví dụ: `toneblob-ara-vst3`), chọn **Public** (hoặc Private), bấm **Create repository**.
-
-### Bước 2: Giải nén file ZIP và đẩy code lên GitHub
-Mở Terminal / CMD ngay bên trong thư mục vừa giải nén và chạy:
-
-```bash
-git init
-git add .
-git commit -m "Initial ARA2 VST3 project"
-git branch -M main
-git remote add origin https://github.com/TEN_USER_CUA_BAN/toneblob-ara-vst3.git
-git push -u origin main
-```
-
-*(Lưu ý: đảm bảo thư mục ẩn `.github/workflows/build-ara-vst3.yml` cũng được push lên repo!)*
-
-### Bước 3: Tải file `.vst3` đã build xong
-1. Mở repo trên GitHub → chuyển sang tab **Actions**.
-2. Bạn sẽ thấy workflow **Build MeLửa-dyne** đang tự chạy song song cho **Windows_x64** và **macOS_Universal** (mất khoảng 5–10 phút).
-3. Khi hiện dấu tích xanh, bấm vào lần chạy đó → cuộn xuống mục **Artifacts**.
-4. Tải về file `MeLuadyne_v1.0.0_ARA2_VST3_Windows_x64.zip` (hoặc bản macOS).
-
-### Bước 4: Cài vào Cubase & dùng chế độ ARA2 (như Melodyne)
-1. Giải nén thư mục `MeLửa-dyne.vst3` vừa tải:
-   - **Windows**: Copy vào `C:\Program Files\Common Files\VST3\`
-   - **macOS**: Copy vào `~/Library/Audio/Plug-Ins/VST3/`
-2. Mở **Cubase** (12 / 13 / 14) → **Studio → VST Plug-in Manager → Rescan**.
-3. Chọn 1 đoạn Audio Event vocal trong Cubase → vào menu **Audio → Extensions → MeLửa-dyne**!
-   Plugin sẽ tự mở ở **Lower Zone** dưới dạng **ARA2 Extension** giống hệt Melodyne (chỉnh trực tiếp không cần thu lại realtime).
-
-## Chạy lại build thủ công
-Trong GitHub → tab **Actions** → chọn workflow → bấm **Run workflow** bất kỳ lúc nào sau khi bạn chỉnh sửa code C++ trong `Source/`.
+## Cài đặt vào Cubase
+1. Tải artifact **`MeLuadyne_v1.2.6_ARA2_VST3_Windows_x64.zip`** từ GitHub → tab **Actions**.
+2. Giải nén sẽ được thư mục `MeLuadyne_v1.2.6_ARA2_VST3_Windows_x64/MeLuadyne_v1.2.6.vst3`.
+3. Copy thư mục **`MeLuadyne_v1.2.6.vst3`** vào:
+   - **Windows**: `C:\Program Files\Common Files\VST3\`
+4. Mở Cubase → **Studio → VST Plug-in Manager → Rescan**.
+5. Chọn 1 Audio Event vocal → **Audio → Extensions → MeLuadyne_v1.2.6**.

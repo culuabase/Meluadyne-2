@@ -133,3 +133,86 @@ export function dbToLinear(db: number): number {
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
+
+// Krumhansl-Schmuckler pitch-class tone profiles for automatic key & scale detection
+const MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+const MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+function correlateProfile(hist: number[], root: number, profile: number[]): number {
+  let meanH = 0;
+  let meanP = 0;
+  for (let i = 0; i < 12; i++) {
+    meanH += hist[(root + i) % 12];
+    meanP += profile[i];
+  }
+  meanH /= 12;
+  meanP /= 12;
+  let num = 0;
+  let denH = 0;
+  let denP = 0;
+  for (let i = 0; i < 12; i++) {
+    const dh = hist[(root + i) % 12] - meanH;
+    const dp = profile[i] - meanP;
+    num += dh * dp;
+    denH += dh * dh;
+    denP += dp * dp;
+  }
+  const denom = Math.sqrt(denH * denP);
+  return denom > 1e-8 ? num / denom : 0;
+}
+
+export function detectKeyAndScale(
+  notes: Array<{ origMidi: number; start: number; end: number; isSibilant?: boolean }>
+): { keyRoot: number; scaleType: ScaleType; confidence: number } {
+  const hist = new Array<number>(12).fill(0);
+  let totalWeight = 0;
+  for (const n of notes) {
+    if (n.isSibilant) continue;
+    const dur = Math.max(0.02, n.end - n.start);
+    const pc = (((Math.round(n.origMidi) % 12) + 12) % 12);
+    hist[pc] += dur;
+    totalWeight += dur;
+  }
+  if (totalWeight <= 0.01) {
+    return { keyRoot: 0, scaleType: 'major', confidence: 0 };
+  }
+
+  let bestRoot = 0;
+  let bestScale: ScaleType = 'major';
+  let bestScore = -2;
+
+  for (let root = 0; root < 12; root++) {
+    const majScore = correlateProfile(hist, root, MAJOR_PROFILE);
+    if (majScore > bestScore) {
+      bestScore = majScore;
+      bestRoot = root;
+      bestScale = 'major';
+    }
+    const minScore = correlateProfile(hist, root, MINOR_PROFILE);
+    if (minScore > bestScore) {
+      bestScore = minScore;
+      bestRoot = root;
+      bestScale = 'minor';
+    }
+  }
+
+  // Refine minor sub-mode (harmonic minor vs dorian vs natural minor) when dominant evidence exists
+  if (bestScale === 'minor') {
+    const wHarm7 = hist[(bestRoot + 11) % 12];
+    const wNat7 = hist[(bestRoot + 10) % 12];
+    const wMaj6 = hist[(bestRoot + 9) % 12];
+    const wMin6 = hist[(bestRoot + 8) % 12];
+    if (wHarm7 > wNat7 * 1.45 && wHarm7 > totalWeight * 0.04) {
+      bestScale = 'harmonic_minor';
+    } else if (wMaj6 > wMin6 * 1.45 && wMaj6 > totalWeight * 0.05) {
+      bestScale = 'dorian';
+    }
+  }
+
+  return {
+    keyRoot: bestRoot,
+    scaleType: bestScale,
+    confidence: clamp((bestScore + 1) * 0.5, 0, 1),
+  };
+}
+

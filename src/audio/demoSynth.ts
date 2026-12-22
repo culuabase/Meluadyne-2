@@ -136,12 +136,14 @@ export function generateDemoVocalBuffer(
       const tNorm = i / noteLen;
       const tSec = i / sr;
 
-      // Natural vocal attack scoop & drift + delayed vibrato
-      const scoop = -0.32 * Math.exp(-tSec / 0.045);
-      const drift = note.drift * (tNorm - 0.5) * 1.4;
-      const vibEnv = Math.min(1, Math.max(0, (tSec - 0.08) / 0.16));
-      const vibrato = Math.sin(2 * Math.PI * note.vibratoRate * tSec) * note.vibratoDepth * vibEnv;
-      const instMidi = note.midi + scoop + drift + vibrato;
+      // Natural vocal attack scoop, brief overshoot, drift & expressive vibrato with micro-detail
+      const scoop = -0.85 * Math.exp(-tSec / 0.042);
+      const overshoot = 0.42 * Math.exp(-Math.pow((tSec - 0.068) / 0.028, 2));
+      const drift = note.drift * (tNorm - 0.5) * 1.65;
+      const vibEnv = Math.min(1, Math.max(0, (tSec - 0.06) / 0.14));
+      const vibrato = Math.sin(2 * Math.PI * note.vibratoRate * tSec) * (note.vibratoDepth * 1.45) * vibEnv;
+      const microWobble = Math.sin(2 * Math.PI * 13.7 * tSec + note.start * 5) * 0.055;
+      const instMidi = note.midi + scoop + overshoot + drift + vibrato + microWobble;
       const freq = midiToFreq(instMidi);
 
       phase += freq / sr;

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  evaluateCustomCurveOffset,
   evaluateDisplayedMidi,
   simplifyFreehandCurveToNodes,
 } from '../audio/renderer';
@@ -20,6 +21,14 @@ import {
   SCALE_DEFINITIONS,
   snapMidiToScale,
 } from '../utils/musicTheory';
+import {
+  adjustBgHex,
+  adjustGridAlpha,
+  adjustNoteHex,
+  AppearanceSettings,
+  DEFAULT_APPEARANCE,
+} from '../utils/appearance';
+import { getToolCursorCss } from '../utils/toolCursors';
 
 interface PitchCanvasProps {
   notes: PitchNote[];
@@ -28,6 +37,7 @@ interface PitchCanvasProps {
   selectedIds: Set<string>;
   tool: ToolMode;
   canvasTheme: CanvasTheme;
+  appearance?: AppearanceSettings;
   keyRoot: number;
   scaleType: ScaleType;
   snapToScale: boolean;
@@ -38,14 +48,21 @@ interface PitchCanvasProps {
   playheadTime: number;
   isPlaying: boolean;
   isBypassed: boolean;
+  showOriginalNotes: boolean;
   loopRange: [number, number] | null;
   onSelectNotes: (ids: Set<string>) => void;
   onNotesChange: (nextNotes: PitchNote[], commitHistory?: boolean, label?: string) => void;
   onSplitNote: (noteId: string, timelineTime: number) => void;
+  onMergeNotes: (leftId: string, rightId: string) => void;
   onSeek: (time: number) => void;
   onAuditionMidi: (midi: number) => void;
+  onStartHoldAudition: (midi: number) => void;
+  onUpdateHoldAudition: (midi: number) => void;
+  onStopHoldAudition: () => void;
   onZoomChange: (nextPxPerSec: number, nextPxPerSemi: number) => void;
   onOpenContextPalette: (screenX: number, screenY: number) => void;
+  onDoubleClickEmpty?: (time: number) => void;
+  trackKey?: number;
 }
 
 type DragKind =
@@ -64,6 +81,7 @@ type DragKind =
   | 'drag-curve-node'
   | 'transition-smooth'
   | 'pan'
+  | 'zoom-drag'
   | 'marquee'
   | 'scrub';
 
@@ -81,6 +99,14 @@ interface DragState {
   lastAuditionMidi: number | null;
   hasMutated: boolean;
   nodeIndex?: number;
+  nodeStartOffset?: number;
+  drawPendingAnchor?: boolean;
+  startPxPerSec?: number;
+  startPxPerSemi?: number;
+  anchorTime?: number;
+  anchorMidi?: number;
+  altDown?: boolean;
+  neighborSnapshots?: Map<string, PitchNote>;
 }
 
 const COL_TUNING_WIDTH = 22;
@@ -187,6 +213,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   selectedIds,
   tool,
   canvasTheme,
+  appearance = DEFAULT_APPEARANCE,
   keyRoot,
   scaleType,
   snapToScale,
@@ -197,14 +224,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   playheadTime,
   isPlaying,
   isBypassed,
+  showOriginalNotes,
   loopRange,
   onSelectNotes,
   onNotesChange,
   onSplitNote,
+  onMergeNotes,
   onSeek,
   onAuditionMidi,
+  onStartHoldAudition,
+  onUpdateHoldAudition,
+  onStopHoldAudition,
   onZoomChange,
   onOpenContextPalette,
+  onDoubleClickEmpty,
+  trackKey = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -213,14 +247,46 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const [scrollTop, setScrollTop] = useState(0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoverSplitPos, setHoverSplitPos] = useState<{ noteId: string; x: number } | null>(null);
+  const [hoverMergeSeam, setHoverMergeSeam] = useState<{ leftId: string; rightId: string; x: number; yMid: number } | null>(null);
   const [dragLabel, setDragLabel] = useState<{ x: number; y: number; text: string } | null>(null);
   const [pointerPos, setPointerPos] = useState<{ x: number; y: number } | null>(null);
   const [draftCurve, setDraftCurve] = useState<{ noteId: string; nodes: CustomCurveNode[] } | null>(null);
   const [freehandStroke, setFreehandStroke] = useState<{ noteId: string; pts: CustomCurveNode[] } | null>(null);
+  const [worldStroke, setWorldStroke] = useState<Array<{ time: number; midi: number }> | null>(null);
   const [hoveredNode, setHoveredNode] = useState<{ noteId: string; index: number } | null>(null);
+  const [hoveredCurveInsert, setHoveredCurveInsert] = useState<{ noteId: string; t: number; offset: number; x: number; y: number } | null>(null);
   const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
+  const [blobScale, setBlobScale] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('meluadyne_blob_scale_v1'));
+      return Number.isFinite(saved) && saved >= 0.4 && saved <= 2.4 ? saved : 1.0;
+    } catch {
+      return 1.0;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('meluadyne_blob_scale_v1', String(blobScale));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [blobScale]);
+  const [isGrabbing, setIsGrabbing] = useState<boolean>(false);
   const dragRef = useRef<DragState | null>(null);
   const freehandPtsRef = useRef<CustomCurveNode[]>([]);
+  const worldStrokeRef = useRef<Array<{ time: number; midi: number }>>([]);
+  const cornerDragRef = useRef<{
+    startX: number;
+    startY: number;
+    initPxSec: number;
+    initPxSemi: number;
+    centerTime: number;
+    centerMidi: number;
+  } | null>(null);
+  const blobSliderDragRef = useRef<{
+    startY: number;
+    initScale: number;
+  } | null>(null);
 
   const isClassic = canvasTheme === 'classic';
 
@@ -243,9 +309,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const hasCenteredRef = useRef(false);
+  const lastCenteredKeyRef = useRef<number | null>(null);
   useEffect(() => {
-    if (hasCenteredRef.current || viewport.height <= 300 || notes.length === 0) return;
+    if (lastCenteredKeyRef.current === trackKey || viewport.height <= 300 || notes.length === 0) return;
     const avgMidi = notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length;
     const targetRowY = (MIDI_MAX - avgMidi) * pxPerSemitone;
     const desiredScrollTop = clamp(
@@ -253,9 +319,10 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       0,
       Math.max(0, totalHeight - (viewport.height - RULER_HEIGHT))
     );
+    setScrollLeft(0);
     setScrollTop(desiredScrollTop);
-    hasCenteredRef.current = true;
-  }, [notes, pxPerSemitone, totalHeight, viewport.height]);
+    lastCenteredKeyRef.current = trackKey;
+  }, [notes, pxPerSemitone, totalHeight, trackKey, viewport.height]);
 
   const timeToScreenX = useCallback(
     (time: number) => KEYBOARD_WIDTH + time * pxPerSecond - scrollLeft,
@@ -279,18 +346,18 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const getTransitionArcGeometry = useCallback(
     (a: PitchNote, b: PitchNote) => {
-      const smoothPct = clamp(b.transitionSmoothPct ?? 50, 0, 100);
+      const smoothPct = clamp(b.transitionSmoothPct ?? 20, 0, 100);
       const aWidth = Math.max(12, (a.end - a.start) * pxPerSecond);
       const bWidth = Math.max(12, (b.end - b.start) * pxPerSecond);
-      const pullA = Math.min(aWidth * 0.42, 4 + (smoothPct / 100) * Math.max(24, aWidth * 0.36));
-      const pullB = Math.min(bWidth * 0.42, 4 + (smoothPct / 100) * Math.max(24, bWidth * 0.36));
+      const pullA = Math.min(aWidth * 0.34, 2.5 + (smoothPct / 100) * Math.max(18, aWidth * 0.28));
+      const pullB = Math.min(bWidth * 0.34, 2.5 + (smoothPct / 100) * Math.max(18, bWidth * 0.28));
       const ax = timeToScreenX(a.end) - pullA;
       const ay = midiToScreenY(a.targetMidi);
       const bx = timeToScreenX(b.start) + pullB;
       const by = midiToScreenY(b.targetMidi);
       const midX = (ax + bx) * 0.5;
-      // Sharp step (smooth=0) bends tightly at vertical midpoint; soft glide (smooth=100) pulls gently across span
-      const tension = 0.05 + (smoothPct / 100) * 0.45;
+      // Tight natural transition at default 20%; soft sweeping glide when dragged up toward 100%
+      const tension = 0.04 + (smoothPct / 100) * 0.38;
       const c1x = ax + (bx - ax) * (0.5 - tension * 0.65);
       const c2x = bx - (bx - ax) * (0.5 - tension * 0.65);
       return { ax, ay, bx, by, midX, c1x, c2x, smoothPct };
@@ -311,11 +378,13 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         if (x < Math.min(ax, bx) - 10 || x > Math.max(ax, bx) + 10) continue;
         for (let s = 0; s <= 18; s++) {
           const t = s / 18;
+          // Only activate transition tool in the MIDDLE section between the two notes (avoid misclicks near note heads/tails)
+          if (t < 0.3 || t > 0.7) continue;
           const u = 1 - t;
           const px = u * u * u * ax + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * bx;
           const py = u * u * u * ay + 3 * u * u * t * ay + 3 * u * t * t * by + t * t * t * by;
           const dSq = (x - px) ** 2 + (y - py) ** 2;
-          if (dSq <= 12 * 12 && (!best || dSq < best.distSq)) {
+          if (dSq <= 10 * 10 && (!best || dSq < best.distSq)) {
             best = { leftNote: a, rightNote: b, distSq: dSq };
           }
         }
@@ -323,6 +392,29 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return best ? { leftNote: best.leftNote, rightNote: best.rightNote } : null;
     },
     [getTransitionArcGeometry, notes]
+  );
+
+  const findAdjacentSeamAt = useCallback(
+    (x: number, y: number): { leftId: string; rightId: string; x: number; yMid: number } | null => {
+      if (x < KEYBOARD_WIDTH || y < RULER_HEIGHT) return null;
+      const sorted = [...notes].sort((p, q) => p.start - q.start);
+      const halfH = Math.max(18, pxPerSemitone * 1.15);
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i];
+        const b = sorted[i + 1];
+        if (b.start - a.end > 0.12) continue;
+        const seamX = (timeToScreenX(a.end) + timeToScreenX(b.start)) * 0.5;
+        const cyA = midiToScreenY(a.targetMidi);
+        const cyB = midiToScreenY(b.targetMidi);
+        const minY = Math.min(cyA, cyB) - halfH;
+        const maxY = Math.max(cyA, cyB) + halfH;
+        if (Math.abs(x - seamX) <= 9 && y >= minY && y <= maxY) {
+          return { leftId: a.id, rightId: b.id, x: seamX, yMid: (cyA + cyB) * 0.5 };
+        }
+      }
+      return null;
+    },
+    [midiToScreenY, notes, pxPerSemitone, timeToScreenX]
   );
 
   const hitTestNote = useCallback(
@@ -386,6 +478,50 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     [draftCurve, midiToScreenY, notes, pxPerSecond, timeToScreenX, tool]
   );
 
+  const findCurveSegmentAt = useCallback(
+    (x: number, y: number): { note: PitchNote; t: number; offset: number; px: number; py: number; insertIndex: number; baseNodes: CustomCurveNode[] } | null => {
+      if (tool !== 'draw' && !draftCurve) return null;
+      const hitDist = 9;
+      const candidates: Array<{ note: PitchNote; nodes: CustomCurveNode[] }> = [];
+      if (draftCurve && draftCurve.nodes.length >= 2) {
+        const dn = notes.find((n) => n.id === draftCurve.noteId);
+        if (dn) candidates.push({ note: dn, nodes: draftCurve.nodes });
+      }
+      if (tool === 'draw') {
+        for (let ni = notes.length - 1; ni >= 0; ni--) {
+          const n = notes[ni];
+          if (draftCurve && draftCurve.noteId === n.id) continue;
+          if (n.customCurve && n.customCurve.length >= 2) {
+            candidates.push({ note: n, nodes: n.customCurve });
+          }
+        }
+      }
+      for (const { note, nodes: activeNodes } of candidates) {
+        const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
+        const nx1 = timeToScreenX(note.start);
+        const firstX = nx1 + activeNodes[0].t * bw;
+        const lastX = nx1 + activeNodes[activeNodes.length - 1].t * bw;
+        if (x < firstX - hitDist || x > lastX + hitDist) continue;
+        const t = clamp((x - nx1) / bw, activeNodes[0].t, activeNodes[activeNodes.length - 1].t);
+        const sampledOff = evaluateCustomCurveOffset(activeNodes, t);
+        if (sampledOff === null) continue;
+        const cy = midiToScreenY(note.targetMidi + sampledOff);
+        if (Math.abs(y - cy) <= hitDist) {
+          let insertIndex = activeNodes.length;
+          for (let i = 0; i < activeNodes.length; i++) {
+            if (activeNodes[i].t > t) {
+              insertIndex = i;
+              break;
+            }
+          }
+          return { note, t, offset: sampledOff, px: nx1 + t * bw, py: cy, insertIndex, baseNodes: [...activeNodes] };
+        }
+      }
+      return null;
+    },
+    [draftCurve, midiToScreenY, notes, pxPerSecond, timeToScreenX, tool]
+  );
+
   const commitDraftCurve = useCallback(() => {
     if (!draftCurve) return;
     const updated = notes.map((n) =>
@@ -402,21 +538,63 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     setFreehandStroke(null);
   }, []);
 
-  // Confirm/cancel draft curve with Enter / Escape
+  const clearNoteCurve = useCallback(
+    (noteId: string) => {
+      const updated = notes.map((n) => (n.id === noteId ? { ...n, customCurve: undefined } : n));
+      onNotesChange(updated, true, 'Xóa đường vẽ cao độ');
+      if (draftCurve?.noteId === noteId) setDraftCurve(null);
+    },
+    [draftCurve, notes, onNotesChange]
+  );
+
+  // Clear orphaned draft curve if the note disappears (undo, delete, split, merge, new track)
   useEffect(() => {
-    if (!draftCurve) return;
+    if (draftCurve && !notes.some((n) => n.id === draftCurve.noteId)) {
+      setDraftCurve(null);
+      setFreehandStroke(null);
+    }
+  }, [draftCurve, notes]);
+
+  useEffect(() => {
+    if (tool !== 'draw') {
+      setHoveredCurveInsert(null);
+    }
+  }, [tool]);
+
+  // Confirm/cancel/clear draft curve with Enter / Escape / Delete / Backspace
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        commitDraftCurve();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        cancelDraftCurve();
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (draftCurve) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitDraftCurve();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelDraftCurve();
+          return;
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          clearNoteCurve(draftCurve.noteId);
+          return;
+        }
+      } else if (tool === 'draw' && (e.key === 'Delete' || e.key === 'Backspace')) {
+        const targetId = hoveredId && notes.some((n) => n.id === hoveredId && n.customCurve?.length)
+          ? hoveredId
+          : notes.find((n) => selectedIds.has(n.id) && n.customCurve?.length)?.id;
+        if (targetId) {
+          e.preventDefault();
+          clearNoteCurve(targetId);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cancelDraftCurve, commitDraftCurve, draftCurve]);
+  }, [cancelDraftCurve, clearNoteCurve, commitDraftCurve, draftCurve, hoveredId, notes, selectedIds, tool]);
 
   // High-DPI Melodyne Canvas Rendering
   useEffect(() => {
@@ -436,7 +614,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     ctx.scale(dpr, dpr);
 
     // 1. Canvas Background
-    ctx.fillStyle = isClassic ? '#f5f6f8' : '#131417';
+    ctx.fillStyle = adjustBgHex(isClassic ? '#f5f6f8' : '#131417', appearance, isClassic);
     ctx.fillRect(0, 0, w, h);
 
     // 2. Pitch Grid Clip Region
@@ -454,32 +632,36 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const inScale = isMidiInScale(midi, keyRoot, scaleType);
       const isRoot = scaleType !== 'chromatic' && pc === keyRoot;
 
+      let laneHex: string;
       if (isClassic) {
         if (scaleType !== 'chromatic') {
-          ctx.fillStyle = isRoot ? '#f6f7f9' : inScale ? '#f2f3f5' : '#e1e3e7';
+          laneHex = isRoot ? '#f6f7f9' : inScale ? '#f2f3f5' : '#e1e3e7';
         } else {
-          ctx.fillStyle = isBlack ? '#e2e4e8' : '#f3f4f6';
+          laneHex = isBlack ? '#e2e4e8' : '#f3f4f6';
         }
       } else {
         if (scaleType !== 'chromatic') {
-          ctx.fillStyle = isRoot ? '#20242c' : inScale ? '#1a1d24' : '#13151a';
+          laneHex = isRoot ? '#20242c' : inScale ? '#1a1d24' : '#13151a';
         } else {
-          ctx.fillStyle = isBlack ? '#131519' : '#181b21';
+          laneHex = isBlack ? '#131519' : '#181b21';
         }
       }
+      ctx.fillStyle = adjustBgHex(laneHex, appearance, isClassic);
       ctx.fillRect(KEYBOARD_WIDTH, yTop, w - KEYBOARD_WIDTH, pxPerSemitone);
 
-      ctx.strokeStyle = isClassic
+      const lineBaseAlpha = isClassic
         ? isRoot
-          ? 'rgba(0,0,0,0.22)'
+          ? 0.22
           : pc === 0
-            ? 'rgba(0,0,0,0.14)'
-            : 'rgba(0,0,0,0.08)'
+            ? 0.14
+            : 0.08
         : isRoot
-          ? 'rgba(255,255,255,0.16)'
+          ? 0.16
           : pc === 0
-            ? 'rgba(255,255,255,0.10)'
-            : 'rgba(255,255,255,0.045)';
+            ? 0.10
+            : 0.045;
+      const lineAlpha = adjustGridAlpha(lineBaseAlpha, appearance).toFixed(3);
+      ctx.strokeStyle = isClassic ? `rgba(0,0,0,${lineAlpha})` : `rgba(255,255,255,${lineAlpha})`;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(KEYBOARD_WIDTH, Math.floor(yTop) + 0.5);
@@ -500,17 +682,19 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const isBar = Math.abs(beatIndex - Math.round(beatIndex / 4) * 4) < 0.01;
       const isBeat = Math.abs(beatIndex - Math.round(beatIndex)) < 0.01;
 
-      ctx.strokeStyle = isClassic
+      const vBaseAlpha = isClassic
         ? isBar
-          ? 'rgba(0,0,0,0.18)'
+          ? 0.18
           : isBeat
-            ? 'rgba(0,0,0,0.09)'
-            : 'rgba(0,0,0,0.035)'
+            ? 0.09
+            : 0.035
         : isBar
-          ? 'rgba(255,255,255,0.14)'
+          ? 0.14
           : isBeat
-            ? 'rgba(255,255,255,0.07)'
-            : 'rgba(255,255,255,0.025)';
+            ? 0.07
+            : 0.025;
+      const vAlpha = adjustGridAlpha(vBaseAlpha, appearance).toFixed(3);
+      ctx.strokeStyle = isClassic ? `rgba(0,0,0,${vAlpha})` : `rgba(255,255,255,${vAlpha})`;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(Math.floor(x) + 0.5, RULER_HEIGHT);
@@ -546,6 +730,60 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
+    // 2.8. Melodyne Gray Metallic Note Target Boxes & Vertical Cut Lines (Pitch & Split tools)
+    if (showOriginalNotes && (tool === 'pitch' || tool === 'split')) {
+      const boxH = Math.max(10, pxPerSemitone);
+      const cutExt = Math.max(9, pxPerSemitone * 0.52);
+      for (const note of notes) {
+        const x = timeToScreenX(note.start);
+        const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
+        if (x + bw < KEYBOARD_WIDTH - 12 || x > w + 12) continue;
+
+        const isSel = selectedIds.has(note.id);
+        const rowCenter = midiToScreenY(Math.round(note.targetMidi));
+        const boxTop = rowCenter - boxH * 0.5;
+
+        const grad = ctx.createLinearGradient(x, boxTop, x, boxTop + boxH);
+        if (isClassic) {
+          grad.addColorStop(0, isSel ? '#c9cdd5' : '#d2d5dc');
+          grad.addColorStop(0.55, isSel ? '#eaecf0' : '#f5f6f8');
+          grad.addColorStop(1, isSel ? '#dfe2e8' : '#eceef2');
+        } else {
+          grad.addColorStop(0, isSel ? '#343a47' : '#272c36');
+          grad.addColorStop(1, isSel ? '#232732' : '#1b1f27');
+        }
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, boxTop, bw, boxH);
+
+        ctx.strokeStyle = isClassic
+          ? isSel
+            ? '#2f343d'
+            : '#5b6069'
+          : isSel
+            ? '#8e98ab'
+            : '#4a5160';
+        ctx.lineWidth = isSel ? 1.15 : 0.85;
+        ctx.strokeRect(x + 0.5, boxTop + 0.5, Math.max(1, bw - 1), Math.max(1, boxH - 1));
+
+        const showL = tool === 'split' || flatLeftSet.has(note.id);
+        const showR = tool === 'split' || flatRightSet.has(note.id);
+        ctx.strokeStyle = isClassic ? '#5a5f68' : '#8f97a8';
+        ctx.lineWidth = 1;
+        if (showL) {
+          ctx.beginPath();
+          ctx.moveTo(x + 0.5, boxTop - cutExt);
+          ctx.lineTo(x + 0.5, boxTop + boxH + cutExt);
+          ctx.stroke();
+        }
+        if (showR) {
+          ctx.beginPath();
+          ctx.moveTo(x + bw + 0.5, boxTop - cutExt);
+          ctx.lineTo(x + bw + 0.5, boxTop + boxH + cutExt);
+          ctx.stroke();
+        }
+      }
+    }
+
     // 3. Draw Organic Melodyne Thermal Blobs (Yellow-White Core -> Orange -> Crimson-Magenta!)
     for (const note of notes) {
       const x = timeToScreenX(note.start);
@@ -554,7 +792,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
       const cy = midiToScreenY(note.targetMidi);
       const gainScale = clamp(dbToLinear(note.gainDb), 0.35, 1.5);
-      const maxHalfH = Math.max(18, pxPerSemitone * 1.24);
+      const maxHalfH = Math.max(8, pxPerSemitone * 1.24 * blobScale);
       const isSelected = selectedIds.has(note.id);
       const isHovered = hoveredId === note.id;
       const flatL = flatLeftSet.has(note.id);
@@ -564,6 +802,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         !note.isSibilant &&
         !isBypassed &&
         !isMidiInScale(Math.round(note.targetMidi), keyRoot, scaleType);
+
+      // Unclipped Melodyne-style ghost original blob outline when dragged vertically off origMidi
+      if (showOriginalNotes && !isBypassed && !note.isSibilant && Math.abs(note.targetMidi - note.origMidi) > 0.08) {
+        const origCy = midiToScreenY(note.origMidi);
+        ctx.save();
+        traceOrganicBlobPath(ctx, x, bw, origCy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
+        ctx.strokeStyle = isClassic ? 'rgba(72, 10, 14, 0.72)' : 'rgba(255, 210, 180, 0.36)';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+        ctx.restore();
+      }
 
       ctx.save();
       traceOrganicBlobPath(ctx, x, bw, cy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
@@ -592,44 +841,48 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         grad.addColorStop(1.0, 'rgba(128, 134, 148, 0.68)');
       } else if (isOutOfScale && isSelected) {
         // Distinct selected OUT-OF-SCALE blob (deep indigo -> cobalt -> electric sky-blue core!)
-        grad.addColorStop(0.0, '#1e1b5e');
-        grad.addColorStop(0.2, '#3137a8');
-        grad.addColorStop(0.42, '#2d76d8');
-        grad.addColorStop(0.5, '#72d5ff');
-        grad.addColorStop(0.58, '#2d76d8');
-        grad.addColorStop(0.8, '#3137a8');
-        grad.addColorStop(1.0, '#1e1b5e');
+        const c = (hex: string) => adjustNoteHex(hex, appearance);
+        grad.addColorStop(0.0, c('#1e1b5e'));
+        grad.addColorStop(0.2, c('#3137a8'));
+        grad.addColorStop(0.42, c('#2d76d8'));
+        grad.addColorStop(0.5, c('#72d5ff'));
+        grad.addColorStop(0.58, c('#2d76d8'));
+        grad.addColorStop(0.8, c('#3137a8'));
+        grad.addColorStop(1.0, c('#1e1b5e'));
       } else if (isOutOfScale) {
         // Distinct unselected OUT-OF-SCALE blob (cool royal-indigo -> azure -> icy cyan core!)
-        grad.addColorStop(0.0, '#2a2f78');
-        grad.addColorStop(0.2, '#3c5ec2');
-        grad.addColorStop(0.38, '#53a2eb');
-        grad.addColorStop(0.48, '#c7efff');
-        grad.addColorStop(0.5, '#e8f9ff');
-        grad.addColorStop(0.52, '#c7efff');
-        grad.addColorStop(0.62, '#53a2eb');
-        grad.addColorStop(0.8, '#3c5ec2');
-        grad.addColorStop(1.0, '#2a2f78');
+        const c = (hex: string) => adjustNoteHex(hex, appearance);
+        grad.addColorStop(0.0, c('#2a2f78'));
+        grad.addColorStop(0.2, c('#3c5ec2'));
+        grad.addColorStop(0.38, c('#53a2eb'));
+        grad.addColorStop(0.48, c('#c7efff'));
+        grad.addColorStop(0.5, c('#e8f9ff'));
+        grad.addColorStop(0.52, c('#c7efff'));
+        grad.addColorStop(0.62, c('#53a2eb'));
+        grad.addColorStop(0.8, c('#3c5ec2'));
+        grad.addColorStop(1.0, c('#2a2f78'));
       } else if (isSelected) {
         // Exact Melodyne selected blob gradient (deep magenta -> crimson-ruby -> warm coral core!)
-        grad.addColorStop(0.0, '#72084d');
-        grad.addColorStop(0.18, '#b4125f');
-        grad.addColorStop(0.38, '#df4840');
-        grad.addColorStop(0.5, '#f06f3e');
-        grad.addColorStop(0.62, '#df4840');
-        grad.addColorStop(0.82, '#b4125f');
-        grad.addColorStop(1.0, '#72084d');
+        const c = (hex: string) => adjustNoteHex(hex, appearance);
+        grad.addColorStop(0.0, c('#72084d'));
+        grad.addColorStop(0.18, c('#b4125f'));
+        grad.addColorStop(0.38, c('#df4840'));
+        grad.addColorStop(0.5, c('#f06f3e'));
+        grad.addColorStop(0.62, c('#df4840'));
+        grad.addColorStop(0.82, c('#b4125f'));
+        grad.addColorStop(1.0, c('#72084d'));
       } else {
         // Exact Melodyne classic unselected blob gradient (magenta edge -> orange -> glowing pale yellow-white core!)
-        grad.addColorStop(0.0, '#8f135c');
-        grad.addColorStop(0.2, '#cc2a5c');
-        grad.addColorStop(0.36, '#ee783d');
-        grad.addColorStop(0.47, '#ffe896');
-        grad.addColorStop(0.5, '#fffadf');
-        grad.addColorStop(0.53, '#ffe896');
-        grad.addColorStop(0.64, '#ee783d');
-        grad.addColorStop(0.8, '#cc2a5c');
-        grad.addColorStop(1.0, '#8f135c');
+        const c = (hex: string) => adjustNoteHex(hex, appearance);
+        grad.addColorStop(0.0, c('#8f135c'));
+        grad.addColorStop(0.2, c('#cc2a5c'));
+        grad.addColorStop(0.36, c('#ee783d'));
+        grad.addColorStop(0.47, c('#ffe896'));
+        grad.addColorStop(0.5, c('#fffadf'));
+        grad.addColorStop(0.53, c('#ffe896'));
+        grad.addColorStop(0.64, c('#ee783d'));
+        grad.addColorStop(0.8, c('#cc2a5c'));
+        grad.addColorStop(1.0, c('#8f135c'));
       }
 
       ctx.fillStyle = grad;
@@ -649,23 +902,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         ctx.fillRect(x, cy - maxHalfH, bw, maxHalfH * 2);
       }
 
-      // Subtle original pitch curve inside selected blob (dark maroon shadow contour like reference!)
-      if (isSelected && Math.abs(note.driftPct - 100) + Math.abs(note.modulationPct - 100) > 2) {
-        const samplesOrig = Math.max(12, Math.min(48, Math.floor(bw / 3)));
-        ctx.strokeStyle = 'rgba(62, 6, 12, 0.65)';
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        for (let i = 0; i <= samplesOrig; i++) {
-          const tNorm = i / samplesOrig;
-          const px = x + tNorm * bw;
-          const origOffset =
-            evaluateDisplayedMidi({ ...note, targetMidi: note.targetMidi, driftPct: 100, modulationPct: 100 }, tNorm);
-          const py = midiToScreenY(origOffset);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-      }
+      // (Unedited reference curve moved outside clip region below so overshoots remain visible!)
 
       // Formant shift resonance bar when modified
       if (Math.abs(note.formantShift) >= 0.08) {
@@ -804,8 +1041,40 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
-    // 6. Draw Iconic Melodyne Dark-Crimson Pitch Curve WITH crisp White Halo!
+    // 6. Draw Iconic Melodyne Dark-Crimson Pitch Curve WITH crisp White Halo (UNCLIPPED so scoops/overshoots escape the blob!)
     if (sorted.length > 0) {
+      // Optional faint unclipped original pitch curve when drift/modulation/customCurve is edited
+      for (const note of sorted) {
+        if (isBypassed) continue;
+        const isDraftNote = draftCurve?.noteId === note.id;
+        const hasCurveEdit = isDraftNote || (note.customCurve && note.customCurve.length >= 2);
+        const hasDriftModEdit = selectedIds.has(note.id) && Math.abs(note.driftPct - 100) + Math.abs(note.modulationPct - 100) > 2;
+        if (!hasCurveEdit && !hasDriftModEdit) continue;
+        const x = timeToScreenX(note.start);
+        const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
+        if (x + bw < KEYBOARD_WIDTH - 40 || x > w + 40) continue;
+        const refSamples = Math.max(24, Math.min(320, Math.max(note.contour.length * 2, Math.ceil(bw / 1.5))));
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = isClassic ? 'rgba(62, 8, 12, 0.42)' : 'rgba(255, 220, 195, 0.30)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (let i = 0; i <= refSamples; i++) {
+          const tNorm = i / refSamples;
+          const px = x + tNorm * bw;
+          const refMidi = evaluateDisplayedMidi(
+            { ...note, targetMidi: note.targetMidi, driftPct: 100, modulationPct: 100, customCurve: undefined, vibrato: undefined },
+            tNorm
+          );
+          const py = midiToScreenY(refMidi);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
       const drawSingleCurvePath = () => {
         ctx.beginPath();
         let started = false;
@@ -813,17 +1082,22 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const note = sorted[idx];
           const x = timeToScreenX(note.start);
           const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
-          const samplesCount = Math.max(16, Math.min(60, Math.floor(bw / 2.6)));
+          if (x + bw < KEYBOARD_WIDTH - 40 || x > w + 40) {
+            started = false;
+            continue;
+          }
+          const contourLen = note.contour ? note.contour.length : 0;
+          const samplesCount = Math.max(24, Math.min(360, Math.max(contourLen * 2, Math.ceil(bw / 1.4))));
           const prev = idx > 0 ? sorted[idx - 1] : null;
           const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
-          const connected = prev && note.start - prev.end <= 0.14;
+          const connected = prev && note.start - prev.end <= 0.16 && Math.abs(note.targetMidi - prev.targetMidi) <= 14;
 
           for (let i = 0; i <= samplesCount; i++) {
             const tNorm = i / samplesCount;
             const px = x + tNorm * bw;
             const dispMidi = isBypassed
               ? evaluateDisplayedMidi(
-                  { ...note, targetMidi: note.origMidi, driftPct: 100, modulationPct: 100, transitionSmoothPct: 0 },
+                  { ...note, targetMidi: note.origMidi, driftPct: 100, modulationPct: 100, transitionSmoothPct: 0, customCurve: undefined, vibrato: undefined },
                   tNorm,
                   prev,
                   next
@@ -844,16 +1118,18 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 
-      // Crisp pale highlight halo (makes crimson line super readable across both yellow & deep magenta!)
+      // Razor-sharp pale cream-white outer halo (matches Melodyne reference screenshot!)
       drawSingleCurvePath();
-      ctx.strokeStyle = isClassic ? 'rgba(255, 252, 240, 0.85)' : 'rgba(255, 235, 200, 0.28)';
-      ctx.lineWidth = 3.4;
+      ctx.strokeStyle = isClassic ? 'rgba(255, 255, 255, 0.90)' : 'rgba(255, 232, 200, 0.48)';
+      ctx.lineWidth = isClassic ? 3.2 : 3.3;
       ctx.stroke();
 
-      // Iconic deep Melodyne red/maroon pitch curve line
+      // Deep rust-crimson Melodyne pitch curve core
       drawSingleCurvePath();
-      ctx.strokeStyle = isBypassed ? '#2f65a3' : '#941404';
-      ctx.lineWidth = 1.65;
+      ctx.strokeStyle = isBypassed
+        ? '#2f65a3'
+        : adjustNoteHex(isClassic ? '#8c1804' : '#d63315', appearance);
+      ctx.lineWidth = isClassic ? 1.65 : 1.75;
       ctx.stroke();
       ctx.restore();
     }
@@ -918,18 +1194,25 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       if (!activeNodes || activeNodes.length < 2) continue;
 
       const showNodes = tool === 'draw' || isDraft || selectedIds.has(note.id);
+      const tFirst = activeNodes[0].t;
+      const tLast = activeNodes[activeNodes.length - 1].t;
+      const spanPx = Math.max(12, (tLast - tFirst) * bw);
+      const curveSteps = Math.max(20, Math.min(260, Math.ceil(spanPx / 2.2)));
       ctx.save();
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 
-      // Subtle dark outline so crisp white Vovious line pops on BOTH light Melodyne and dark canvas!
+      // Smooth cosine-interpolated Vovious pitch curve (matches audio rendering 1-to-1!)
       ctx.beginPath();
-      activeNodes.forEach((pt, idx) => {
-        const px = x + pt.t * bw;
-        const py = midiToScreenY(note.targetMidi + pt.offset);
-        if (idx === 0) ctx.moveTo(px, py);
+      for (let s = 0; s <= curveSteps; s++) {
+        const u = s / curveSteps;
+        const t = tFirst + u * (tLast - tFirst);
+        const off = evaluateCustomCurveOffset(activeNodes, t) ?? activeNodes[0].offset;
+        const px = x + t * bw;
+        const py = midiToScreenY(note.targetMidi + off);
+        if (s === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
-      });
+      }
       ctx.strokeStyle = isClassic ? 'rgba(28, 12, 24, 0.55)' : 'rgba(0, 0, 0, 0.55)';
       ctx.lineWidth = 4.0;
       ctx.stroke();
@@ -939,7 +1222,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.lineWidth = 2.0;
       ctx.stroke();
 
-      // Hollow white circle nodes (○) at peaks/troughs (exact look of attached Vovious screenshot!)
+      // Hollow white circle nodes (○) at anchors/peaks/troughs
       if (showNodes) {
         activeNodes.forEach((pt, idx) => {
           const px = x + pt.t * bw;
@@ -953,24 +1236,103 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           ctx.lineWidth = isHov ? 2.2 : 1.75;
           ctx.stroke();
         });
+        // Subtle ghost anchor dot on hovered segment to indicate click-to-insert
+        if (tool === 'draw' && hoveredCurveInsert?.noteId === note.id && !hoveredNode) {
+          ctx.beginPath();
+          ctx.arc(hoveredCurveInsert.x, hoveredCurveInsert.y, 4.6, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255, 209, 102, 0.32)';
+          ctx.fill();
+          ctx.setLineDash([2, 2]);
+          ctx.strokeStyle = '#ffd166';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
       }
       ctx.restore();
     }
 
-    // Split tool cursor guide line inside hovered blob
-    for (const note of notes) {
-      if (tool === 'split' && hoverSplitPos && hoverSplitPos.noteId === note.id) {
-        const cy = midiToScreenY(note.targetMidi);
-        const maxHalfH = Math.max(18, pxPerSemitone * 1.24);
-        ctx.save();
-        ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = isClassic ? '#1f2329' : '#ffffff';
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.moveTo(hoverSplitPos.x, cy - maxHalfH);
-        ctx.lineTo(hoverSplitPos.x, cy + maxHalfH);
-        ctx.stroke();
-        ctx.restore();
+    // Live world-space freehand brush line (supports drawing outside notes & across multiple notes!)
+    if (worldStroke && worldStroke.length >= 2) {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      worldStroke.forEach((pt, idx) => {
+        const px = timeToScreenX(pt.time);
+        const py = midiToScreenY(pt.midi);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.lineWidth = 4.2;
+      ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Split (Cut) tool crisp vertical cut guide line OR Merge ("Gộp") highlight on existing adjacent seam
+    if (tool === 'split' && hoverMergeSeam) {
+      const sx = hoverMergeSeam.x;
+      const bandTop = Math.max(RULER_HEIGHT + 4, hoverMergeSeam.yMid - Math.max(24, pxPerSemitone * 1.35));
+      const bandBot = Math.min(h - 4, hoverMergeSeam.yMid + Math.max(24, pxPerSemitone * 1.35));
+      ctx.save();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+      ctx.fillRect(sx - 9, bandTop, 18, bandBot - bandTop);
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx, bandTop);
+      ctx.lineTo(sx, bandBot);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const badgeW = 36;
+      const badgeH = 18;
+      const bx = sx - badgeW * 0.5;
+      const by = Math.max(RULER_HEIGHT + 4, bandTop - badgeH - 2);
+      ctx.fillStyle = '#059669';
+      ctx.fillRect(bx, by, badgeW, badgeH);
+      ctx.font = '600 10px "Inter", sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Gộp', sx, by + badgeH * 0.5 + 0.5);
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
+      ctx.restore();
+    } else {
+      for (const note of notes) {
+        if (tool === 'split' && hoverSplitPos && hoverSplitPos.noteId === note.id) {
+          const rowCenter = midiToScreenY(Math.round(note.targetMidi));
+          const cutExt = Math.max(11, pxPerSemitone * 0.62);
+          const yTopCut = rowCenter - pxPerSemitone * 0.5 - cutExt;
+          const yBotCut = rowCenter + pxPerSemitone * 0.5 + cutExt;
+          const sx = hoverSplitPos.x;
+          ctx.save();
+          ctx.strokeStyle = isClassic ? '#1e2228' : '#ffffff';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(sx, yTopCut);
+          ctx.lineTo(sx, yBotCut);
+          ctx.stroke();
+          ctx.fillStyle = '#e67e32';
+          ctx.beginPath();
+          ctx.moveTo(sx, yTopCut + 4.5);
+          ctx.lineTo(sx - 3.6, yTopCut);
+          ctx.lineTo(sx + 3.6, yTopCut);
+          ctx.closePath();
+          ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(sx, yBotCut - 4.5);
+          ctx.lineTo(sx - 3.6, yBotCut);
+          ctx.lineTo(sx + 3.6, yBotCut);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
       }
     }
 
@@ -989,6 +1351,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.strokeRect(mx, my, mw, mh);
       ctx.restore();
     }
+
+    // Clean Zoom tool: no crosshair lines, dot, or overlay while dragging.
 
     // Playhead line
     const phX = timeToScreenX(playheadTime);
@@ -1279,17 +1643,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
     ctx.restore();
   }, [
+    blobScale,
     bpm,
     draftCurve,
     duration,
     freehandStroke,
     globalPeaks,
     getTransitionArcGeometry,
+    hoverMergeSeam,
     hoverSplitPos,
     hoveredId,
     hoveredNode,
+    hoveredCurveInsert,
     hoveredTransitionId,
     isBypassed,
+    appearance,
     isClassic,
     isPlaying,
     keyRoot,
@@ -1304,6 +1672,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     scrollLeft,
     scrollTop,
     selectedIds,
+    showOriginalNotes,
     timeGrid,
     timeToScreenX,
     tool,
@@ -1325,13 +1694,54 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const y = e.clientY - rect.top;
     e.currentTarget.setPointerCapture(e.pointerId);
 
+    // Cubase-style middle-mouse drag panning from ANY tool with closed grabbing-hand cursor
+    if (e.button === 1) {
+      e.preventDefault();
+      setIsGrabbing(true);
+      dragRef.current = {
+        kind: 'pan',
+        startX: x,
+        startY: y,
+        pointerX: x,
+        pointerY: y,
+        startScrollLeft: scrollLeft,
+        startScrollTop: scrollTop,
+        initialNotes: new Map(),
+        primaryId: null,
+        fineMode: false,
+        lastAuditionMidi: null,
+        hasMutated: false,
+      };
+      return;
+    }
+
     if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
-      const factor = e.altKey ? 0.8 : 1.25;
-      onZoomChange(clamp(pxPerSecond * factor, 80, 580), pxPerSemitone);
+      const anchorTime = Math.max(0, screenXToTime(x));
+      const anchorMidi = screenYToMidi(y);
+      dragRef.current = {
+        kind: 'zoom-drag',
+        startX: x,
+        startY: y,
+        pointerX: x,
+        pointerY: y,
+        startScrollLeft: scrollLeft,
+        startScrollTop: scrollTop,
+        initialNotes: new Map(),
+        primaryId: null,
+        fineMode: false,
+        lastAuditionMidi: null,
+        hasMutated: false,
+        startPxPerSec: pxPerSecond,
+        startPxPerSemi: pxPerSemitone,
+        anchorTime,
+        anchorMidi,
+        altDown: e.altKey,
+      };
       return;
     }
 
     if (tool === 'pan') {
+      setIsGrabbing(true);
       dragRef.current = {
         kind: 'pan',
         startX: x,
@@ -1380,6 +1790,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     // Check Vovious curve node hit first when in draw mode (or when draftCurve is active)
     const nodeHit = findCurveNodeAt(x, y);
     if (nodeHit) {
+      if (draftCurve && draftCurve.noteId !== nodeHit.note.id) {
+        commitDraftCurve();
+      }
       const baseNodes =
         draftCurve && draftCurve.noteId === nodeHit.note.id
           ? [...draftCurve.nodes]
@@ -1402,8 +1815,45 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         lastAuditionMidi: null,
         hasMutated: false,
         nodeIndex: nodeHit.index,
+        nodeStartOffset: baseNodes[nodeHit.index]?.offset ?? 0,
       };
       return;
+    }
+
+    // Check Vovious curve segment hit in draw mode -> insert new anchor node & immediately drag it!
+    if (tool === 'draw') {
+      const segHit = findCurveSegmentAt(x, y);
+      if (segHit) {
+        if (draftCurve && draftCurve.noteId !== segHit.note.id) {
+          commitDraftCurve();
+        }
+        const nextNodes = [...segHit.baseNodes];
+        const newNode: CustomCurveNode = {
+          t: Number(clamp(segHit.t, 0, 1).toFixed(4)),
+          offset: Number(clamp(segHit.offset, -6, 6).toFixed(3)),
+        };
+        nextNodes.splice(segHit.insertIndex, 0, newNode);
+        setDraftCurve({ noteId: segHit.note.id, nodes: nextNodes });
+        onSelectNotes(new Set([segHit.note.id]));
+        setHoveredCurveInsert(null);
+        dragRef.current = {
+          kind: 'drag-curve-node',
+          startX: x,
+          startY: y,
+          pointerX: x,
+          pointerY: y,
+          startScrollLeft: scrollLeft,
+          startScrollTop: scrollTop,
+          initialNotes: new Map([[segHit.note.id, { ...segHit.note }]]),
+          primaryId: segHit.note.id,
+          fineMode: e.altKey,
+          lastAuditionMidi: null,
+          hasMutated: true,
+          nodeIndex: segHit.insertIndex,
+          nodeStartOffset: newNode.offset,
+        };
+        return;
+      }
     }
 
     // Melodyne Pitch Transition Tool: drag yellow transition line between two notes to soften/tighten glide!
@@ -1429,22 +1879,31 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
+    // Split tool requires double-click to cut or merge (single click only selects).
     const hit = hitTestNote(x, y);
 
     if (hit) {
       const { note, edge } = hit;
       if (tool === 'split') {
-        onSplitNote(note.id, screenXToTime(x));
+        onSelectNotes(new Set([note.id]));
         return;
       }
 
       if (tool === 'draw') {
-        // Start freehand Vovious pitch curve drawing across this note!
+        // Auto-commit unsaved draft on a different note before starting a new stroke
+        if (draftCurve && draftCurve.noteId !== note.id) {
+          commitDraftCurve();
+        }
+        // Start pending Vovious stroke: short-click adds anchor point, vertical drag bends anchor, horizontal drag draws freehand curve!
         onSelectNotes(new Set([note.id]));
         const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
         const nx1 = timeToScreenX(note.start);
         const t = clamp((x - nx1) / bw, 0, 1);
-        const offset = clamp(screenYToMidi(y) - note.targetMidi, -4, 4);
+        let rawMidi = screenYToMidi(y);
+        if (e.shiftKey) {
+          rawMidi = snapToScale ? snapMidiToScale(rawMidi, keyRoot, scaleType) : Math.round(rawMidi);
+        }
+        const offset = clamp(rawMidi - note.targetMidi, -6, 6);
         const startPt: CustomCurveNode = { t, offset: Number(offset.toFixed(3)) };
         freehandPtsRef.current = [startPt];
         setFreehandStroke({ noteId: note.id, pts: [startPt] });
@@ -1460,7 +1919,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           primaryId: note.id,
           fineMode: e.altKey,
           lastAuditionMidi: null,
-          hasMutated: true,
+          hasMutated: false,
+          drawPendingAnchor: true,
         };
         return;
       }
@@ -1491,7 +1951,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       else if (tool === 'timing') kind = edge === 'left' ? 'resize-left' : edge === 'right' ? 'resize-right' : 'move-time';
       else kind = edge === 'left' ? 'resize-left' : edge === 'right' ? 'resize-right' : 'move-pitch';
 
-      onAuditionMidi(Math.round(note.targetMidi));
+      let neighborSnapshots: Map<string, PitchNote> | undefined;
+      if (
+        nextSelection.size === 1 &&
+        (kind === 'move-time' || kind === 'resize-left' || kind === 'resize-right')
+      ) {
+        const sorted = [...notes].sort((a, b) => a.start - b.start);
+        const sIdx = sorted.findIndex((n) => n.id === note.id);
+        neighborSnapshots = new Map<string, PitchNote>();
+        if (sIdx > 0) neighborSnapshots.set(sorted[sIdx - 1].id, { ...sorted[sIdx - 1] });
+        if (sIdx >= 0 && sIdx + 1 < sorted.length) {
+          neighborSnapshots.set(sorted[sIdx + 1].id, { ...sorted[sIdx + 1] });
+        }
+      }
+
+      onStartHoldAudition(Math.round(note.targetMidi));
 
       dragRef.current = {
         kind,
@@ -1506,6 +1980,32 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         fineMode: e.altKey,
         lastAuditionMidi: Math.round(note.targetMidi),
         hasMutated: false,
+        neighborSnapshots,
+      };
+      return;
+    }
+
+    if (tool === 'draw') {
+      // Allow drawing freely anywhere on canvas — inside OR outside notes & across multiple notes!
+      const startPt = {
+        time: Math.max(0, screenXToTime(x)),
+        midi: clamp(screenYToMidi(y), MIDI_MIN, MIDI_MAX),
+      };
+      worldStrokeRef.current = [startPt];
+      setWorldStroke([startPt]);
+      dragRef.current = {
+        kind: 'draw-freehand',
+        startX: x,
+        startY: y,
+        pointerX: x,
+        pointerY: y,
+        startScrollLeft: scrollLeft,
+        startScrollTop: scrollTop,
+        initialNotes: new Map(),
+        primaryId: null,
+        fineMode: e.altKey,
+        lastAuditionMidi: null,
+        hasMutated: true,
       };
       return;
     }
@@ -1540,14 +2040,38 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const nHit = findCurveNodeAt(x, y);
       if (nHit) {
         setHoveredNode({ noteId: nHit.note.id, index: nHit.index });
+        setHoveredCurveInsert(null);
       } else {
         setHoveredNode(null);
+        const segHit = tool === 'draw' ? findCurveSegmentAt(x, y) : null;
+        if (segHit) {
+          setHoveredCurveInsert({
+            noteId: segHit.note.id,
+            t: segHit.t,
+            offset: segHit.offset,
+            x: segHit.px,
+            y: segHit.py,
+          });
+        } else {
+          setHoveredCurveInsert(null);
+        }
       }
       if (tool === 'pitch') {
         const transHit = hitTestTransitionArc(x, y);
         setHoveredTransitionId(transHit ? transHit.rightNote.id : null);
       } else {
         setHoveredTransitionId(null);
+      }
+      if (tool === 'split') {
+        const seam = findAdjacentSeamAt(x, y);
+        setHoverMergeSeam(seam);
+        if (seam) {
+          setHoverSplitPos(null);
+          setHoveredId(null);
+          return;
+        }
+      } else {
+        setHoverMergeSeam(null);
       }
       const hit = hitTestNote(x, y);
       setHoveredId(hit ? hit.note.id : null);
@@ -1562,17 +2086,115 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const dy = y - drag.startY;
     const fine = e.altKey || drag.fineMode;
 
-    if (drag.kind === 'draw-freehand' && drag.primaryId) {
-      const note = drag.initialNotes.get(drag.primaryId);
-      if (note) {
-        const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
-        const nx1 = timeToScreenX(note.start);
-        const t = clamp((x - nx1) / bw, 0, 1);
-        const offset = clamp(screenYToMidi(y) - note.targetMidi, -4, 4);
-        const pts = [...freehandPtsRef.current, { t, offset: Number(offset.toFixed(3)) }];
-        freehandPtsRef.current = pts;
-        setFreehandStroke({ noteId: note.id, pts });
-        setDragLabel({ x: x + 16, y: y - 20, text: `${Math.round(offset * 100)}¢` });
+    if (drag.kind === 'draw-freehand') {
+      if (drag.primaryId) {
+        const note = drag.initialNotes.get(drag.primaryId);
+        if (note && drag.drawPendingAnchor) {
+          if (Math.abs(dx) < 8 && Math.abs(dy) >= 5 && freehandPtsRef.current.length >= 1) {
+            // Vertical drag on a note -> create/update anchor node and bend it smoothly (true Vovious behavior!)
+            const startPt = freehandPtsRef.current[0];
+            const ct = clamp(startPt.t, 0.02, 0.98);
+            const co = clamp(startPt.offset, -6, 6);
+            const existing =
+              draftCurve?.noteId === note.id ? [...draftCurve.nodes] : note.customCurve ? [...note.customCurve] : null;
+            let nextNodes: CustomCurveNode[];
+            let anchorIdx: number;
+            if (existing && existing.length >= 2) {
+              nextNodes = [...existing];
+              const nearIdx = nextNodes.findIndex((nd) => Math.abs(nd.t - ct) < 0.015);
+              if (nearIdx >= 0) {
+                anchorIdx = nearIdx;
+                nextNodes[nearIdx] = { ...nextNodes[nearIdx], offset: Number(co.toFixed(3)) };
+              } else {
+                anchorIdx = nextNodes.length;
+                for (let i = 0; i < nextNodes.length; i++) {
+                  if (nextNodes[i].t > ct) {
+                    anchorIdx = i;
+                    break;
+                  }
+                }
+                nextNodes.splice(anchorIdx, 0, { t: Number(ct.toFixed(4)), offset: Number(co.toFixed(3)) });
+              }
+            } else {
+              const startOff = Number(clamp(evaluateDisplayedMidi({ ...note, customCurve: undefined }, 0) - note.targetMidi, -6, 6).toFixed(3));
+              const endOff = Number(clamp(evaluateDisplayedMidi({ ...note, customCurve: undefined }, 1) - note.targetMidi, -6, 6).toFixed(3));
+              nextNodes = [
+                { t: 0, offset: startOff },
+                { t: Number(ct.toFixed(4)), offset: Number(co.toFixed(3)) },
+                { t: 1, offset: endOff },
+              ];
+              anchorIdx = 1;
+            }
+            freehandPtsRef.current = [];
+            setFreehandStroke(null);
+            drag.kind = 'drag-curve-node';
+            drag.nodeIndex = anchorIdx;
+            drag.nodeStartOffset = co;
+            drag.drawPendingAnchor = false;
+            drag.hasMutated = true;
+
+            let nextOff: number;
+            if (fine) {
+              nextOff = clamp(co + (-(y - drag.startY) / pxPerSemitone) * 0.25, -6, 6);
+            } else {
+              let rawMidi = screenYToMidi(y);
+              if (e.shiftKey) {
+                rawMidi = snapToScale ? snapMidiToScale(rawMidi, keyRoot, scaleType) : Math.round(rawMidi);
+              }
+              nextOff = clamp(rawMidi - note.targetMidi, -6, 6);
+            }
+            nextNodes[anchorIdx] = { ...nextNodes[anchorIdx], offset: Number(nextOff.toFixed(3)) };
+            setDraftCurve({ noteId: note.id, nodes: nextNodes });
+            const absMidi = note.targetMidi + nextOff;
+            setDragLabel({
+              x: x + 16,
+              y: y - 20,
+              text: `${midiToNoteName(absMidi)} (${nextOff >= 0 ? '+' : ''}${Math.round(nextOff * 100)}¢)${fine ? ' [Fine]' : e.shiftKey ? ' [Snap]' : ''}`,
+            });
+            return;
+          }
+          if (Math.abs(dx) < 8 && Math.abs(dy) < 5) {
+            return;
+          }
+          drag.drawPendingAnchor = false;
+          drag.hasMutated = true;
+        }
+        if (note) {
+          const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
+          const nx1 = timeToScreenX(note.start);
+          const t = clamp((x - nx1) / bw, 0, 1);
+          let rawMidi = screenYToMidi(y);
+          if (e.shiftKey) {
+            rawMidi = snapToScale ? snapMidiToScale(rawMidi, keyRoot, scaleType) : Math.round(rawMidi);
+          }
+          const offset = clamp(rawMidi - note.targetMidi, -6, 6);
+          const pts = [...freehandPtsRef.current, { t, offset: Number(offset.toFixed(3)) }];
+          freehandPtsRef.current = pts;
+          setFreehandStroke({ noteId: note.id, pts });
+          const absMidi = note.targetMidi + offset;
+          setDragLabel({
+            x: x + 16,
+            y: y - 20,
+            text: `${midiToNoteName(absMidi)} (${offset >= 0 ? '+' : ''}${Math.round(offset * 100)}¢)${e.shiftKey ? ' [Snap]' : ''}`,
+          });
+        }
+      } else {
+        let nextMidi = clamp(screenYToMidi(y), MIDI_MIN, MIDI_MAX);
+        if (e.shiftKey) {
+          nextMidi = snapToScale ? snapMidiToScale(nextMidi, keyRoot, scaleType) : Math.round(nextMidi);
+        }
+        const nextPt = {
+          time: Math.max(0, screenXToTime(x)),
+          midi: nextMidi,
+        };
+        const pts = [...worldStrokeRef.current, nextPt];
+        worldStrokeRef.current = pts;
+        setWorldStroke(pts);
+        setDragLabel({
+          x: x + 16,
+          y: y - 20,
+          text: `${midiToNoteName(nextPt.midi)}${e.shiftKey ? ' [Snap]' : ''}`,
+        });
       }
       return;
     }
@@ -1583,7 +2205,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
         const nx1 = timeToScreenX(note.start);
         const tRaw = clamp((x - nx1) / bw, 0, 1);
-        const offset = clamp(screenYToMidi(y) - note.targetMidi, -4, 4);
+        let offset: number;
+        if (fine && drag.nodeStartOffset !== undefined) {
+          const deltaSemi = -(y - drag.startY) / pxPerSemitone;
+          offset = clamp(drag.nodeStartOffset + deltaSemi * 0.25, -6, 6);
+        } else {
+          let rawMidi = screenYToMidi(y);
+          if (e.shiftKey) {
+            rawMidi = snapToScale ? snapMidiToScale(rawMidi, keyRoot, scaleType) : Math.round(rawMidi);
+          }
+          offset = clamp(rawMidi - note.targetMidi, -6, 6);
+        }
         setDraftCurve((prev) => {
           if (!prev || prev.noteId !== note.id) return prev;
           const nextNodes = prev.nodes.map((pt, i) => {
@@ -1598,7 +2230,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           return { noteId: prev.noteId, nodes: nextNodes };
         });
         drag.hasMutated = true;
-        setDragLabel({ x: x + 16, y: y - 20, text: `${offset >= 0 ? '+' : ''}${Math.round(offset * 100)}¢` });
+        const absMidi = note.targetMidi + offset;
+        setDragLabel({
+          x: x + 16,
+          y: y - 20,
+          text: `${midiToNoteName(absMidi)} (${offset >= 0 ? '+' : ''}${Math.round(offset * 100)}¢)${fine ? ' [Fine]' : e.shiftKey ? ' [Snap]' : ''}`,
+        });
       }
       return;
     }
@@ -1606,6 +2243,35 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     if (drag.kind === 'pan') {
       setScrollLeft(clamp(drag.startScrollLeft - dx, 0, Math.max(0, totalWidth - (viewport.width - KEYBOARD_WIDTH))));
       setScrollTop(clamp(drag.startScrollTop - dy, 0, Math.max(0, totalHeight - (viewport.height - RULER_HEIGHT))));
+      return;
+    }
+
+    if (drag.kind === 'zoom-drag') {
+      const initSec = drag.startPxPerSec ?? pxPerSecond;
+      const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
+      const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
+      const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
+      // Right drag zooms IN, left drag zooms OUT (matches Melodyne expectation)
+      const nextPxSec = clamp(initSec * Math.exp(dx * 0.008), 60, 700);
+      const nextPxSemi = clamp(initSemi * Math.exp(-dy * 0.008), 12, 56);
+      if (Math.hypot(dx, dy) >= 4) {
+        drag.hasMutated = true;
+        onZoomChange(nextPxSec, nextPxSemi);
+        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+        const nextTotalH = NUM_SEMITONES * nextPxSemi;
+        const nextScrollL = clamp(
+          anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
+          0,
+          Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+        );
+        const nextScrollT = clamp(
+          (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
+          0,
+          Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+        );
+        setScrollLeft(nextScrollL);
+        setScrollTop(nextScrollT);
+      }
       return;
     }
 
@@ -1630,90 +2296,188 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return;
     }
 
-    const updated = notes.map((note) => {
-      const init = drag.initialNotes.get(note.id);
-      if (!init) return note;
-
-      if (drag.kind === 'move-pitch') {
-        const deltaSemi = -dy / pxPerSemitone;
-        const rawMidi = clamp(init.targetMidi + deltaSemi, MIDI_MIN, MIDI_MAX);
-        const targetMidi = fine
-          ? rawMidi
-          : snapToScale
-            ? snapMidiToScale(rawMidi, keyRoot, scaleType)
-            : Math.round(rawMidi);
-        drag.hasMutated = true;
-        return { ...note, targetMidi };
-      }
-
-      if (drag.kind === 'move-time') {
+    let updated: PitchNote[];
+    if (drag.kind === 'move-time' && drag.primaryId && drag.initialNotes.size === 1) {
+      const initPrimary = drag.initialNotes.get(drag.primaryId);
+      if (initPrimary) {
         const dt = dx / pxPerSecond;
         const step = getGridStepSeconds(bpm, timeGrid);
-        const snappedStart = fine ? init.start + dt : Math.round((init.start + dt) / (step * 0.5)) * (step * 0.5);
-        const len = init.end - init.start;
-        const nextStart = Math.max(0, snappedStart);
-        drag.hasMutated = true;
-        return { ...note, start: nextStart, end: nextStart + len };
-      }
+        const minDur = 0.05;
+        const len = Math.max(minDur, initPrimary.end - initPrimary.start);
+        const snappedStart = fine
+          ? initPrimary.start + dt
+          : Math.round((initPrimary.start + dt) / (step * 0.5)) * (step * 0.5);
 
-      if (drag.kind === 'resize-left') {
+        const sorted = [...notes].sort((a, b) => a.start - b.start);
+        const sIdx = sorted.findIndex((n) => n.id === drag.primaryId);
+        const prevNote = sIdx > 0 ? sorted[sIdx - 1] : null;
+        const nextNote = sIdx >= 0 && sIdx + 1 < sorted.length ? sorted[sIdx + 1] : null;
+        const prevOrig = prevNote
+          ? (drag.neighborSnapshots?.get(prevNote.id) ?? drag.initialNotes.get(prevNote.id) ?? prevNote)
+          : null;
+        const nextOrig = nextNote
+          ? (drag.neighborSnapshots?.get(nextNote.id) ?? drag.initialNotes.get(nextNote.id) ?? nextNote)
+          : null;
+
+        const minStart = prevOrig ? prevOrig.start + minDur : 0;
+        const maxStart = nextOrig ? Math.max(minStart, nextOrig.end - minDur - len) : Infinity;
+        const nextStart = clamp(snappedStart, minStart, maxStart);
+        const nextEnd = nextStart + len;
+        drag.hasMutated = true;
+
+        updated = notes.map((note) => {
+          if (note.id === drag.primaryId) {
+            return { ...note, start: nextStart, end: nextEnd };
+          }
+          // Push/compress ONLY the immediately adjacent left neighbor's end and restore on pull-back
+          if (prevNote && note.id === prevNote.id) {
+            const basePrevEnd = prevOrig ? prevOrig.end : note.end;
+            return { ...note, end: nextStart < basePrevEnd ? nextStart : basePrevEnd };
+          }
+          // Push/compress ONLY the immediately adjacent right neighbor's start and restore on pull-back
+          if (nextNote && note.id === nextNote.id) {
+            const baseNextStart = nextOrig ? nextOrig.start : note.start;
+            return { ...note, start: nextEnd > baseNextStart ? nextEnd : baseNextStart };
+          }
+          return note;
+        });
+      } else {
+        updated = notes;
+      }
+    } else if (
+      (drag.kind === 'resize-left' || drag.kind === 'resize-right') &&
+      drag.primaryId &&
+      drag.initialNotes.size === 1
+    ) {
+      const initPrimary = drag.initialNotes.get(drag.primaryId);
+      if (initPrimary) {
         const dt = dx / pxPerSecond;
-        const nextStart = clamp(init.start + dt, 0, init.end - 0.06);
+        const minDur = 0.05;
+        const sorted = [...notes].sort((a, b) => a.start - b.start);
+        const sIdx = sorted.findIndex((n) => n.id === drag.primaryId);
+        const prevNote = sIdx > 0 ? sorted[sIdx - 1] : null;
+        const nextNote = sIdx >= 0 && sIdx + 1 < sorted.length ? sorted[sIdx + 1] : null;
+        const prevOrig = prevNote
+          ? (drag.neighborSnapshots?.get(prevNote.id) ?? drag.initialNotes.get(prevNote.id) ?? prevNote)
+          : null;
+        const nextOrig = nextNote
+          ? (drag.neighborSnapshots?.get(nextNote.id) ?? drag.initialNotes.get(nextNote.id) ?? nextNote)
+          : null;
         drag.hasMutated = true;
-        return { ...note, start: nextStart };
-      }
 
-      if (drag.kind === 'resize-right') {
-        const dt = dx / pxPerSecond;
-        const nextEnd = Math.max(init.start + 0.06, init.end + dt);
-        drag.hasMutated = true;
-        return { ...note, end: nextEnd };
+        if (drag.kind === 'resize-left') {
+          const minStart = prevOrig ? prevOrig.start + minDur : 0;
+          const nextStart = clamp(initPrimary.start + dt, minStart, initPrimary.end - minDur);
+          updated = notes.map((note) => {
+            if (note.id === drag.primaryId) return { ...note, start: nextStart };
+            if (prevNote && note.id === prevNote.id) {
+              const basePrevEnd = prevOrig ? prevOrig.end : note.end;
+              return { ...note, end: nextStart < basePrevEnd ? nextStart : basePrevEnd };
+            }
+            return note;
+          });
+        } else {
+          const maxEnd = nextOrig ? Math.max(initPrimary.start + minDur, nextOrig.end - minDur) : Infinity;
+          const nextEnd = clamp(initPrimary.end + dt, initPrimary.start + minDur, maxEnd);
+          updated = notes.map((note) => {
+            if (note.id === drag.primaryId) return { ...note, end: nextEnd };
+            if (nextNote && note.id === nextNote.id) {
+              const baseNextStart = nextOrig ? nextOrig.start : note.start;
+              return { ...note, start: nextEnd > baseNextStart ? nextEnd : baseNextStart };
+            }
+            return note;
+          });
+        }
+      } else {
+        updated = notes;
       }
+    } else {
+      updated = notes.map((note) => {
+        const init = drag.initialNotes.get(note.id);
+        if (!init) return note;
 
-      if (drag.kind === 'modulation') {
-        drag.hasMutated = true;
-        return { ...note, modulationPct: clamp(Math.round(init.modulationPct - dy * 1.4), 0, 220) };
-      }
+        if (drag.kind === 'move-pitch') {
+          const deltaSemi = -dy / pxPerSemitone;
+          const rawMidi = clamp(init.targetMidi + deltaSemi, MIDI_MIN, MIDI_MAX);
+          // Alt held = free continuous micro-pitch; Scale Lock ON = snap to scale; OFF = chromatic semitones
+          const targetMidi = e.altKey
+            ? rawMidi
+            : snapToScale
+              ? snapMidiToScale(rawMidi, keyRoot, scaleType)
+              : Math.round(rawMidi);
+          drag.hasMutated = true;
+          return { ...note, targetMidi };
+        }
 
-      if (drag.kind === 'drift') {
-        drag.hasMutated = true;
-        return { ...note, driftPct: clamp(Math.round(init.driftPct - dy * 1.2), 0, 150) };
-      }
+        if (drag.kind === 'move-time') {
+          const dt = dx / pxPerSecond;
+          const step = getGridStepSeconds(bpm, timeGrid);
+          const snappedStart = fine ? init.start + dt : Math.round((init.start + dt) / (step * 0.5)) * (step * 0.5);
+          const len = init.end - init.start;
+          const nextStart = Math.max(0, snappedStart);
+          drag.hasMutated = true;
+          return { ...note, start: nextStart, end: nextStart + len };
+        }
 
-      if (drag.kind === 'formant') {
-        drag.hasMutated = true;
-        return { ...note, formantShift: Math.round(clamp(init.formantShift - dy / 14, -12, 12) * 10) / 10 };
-      }
+        if (drag.kind === 'resize-left') {
+          const dt = dx / pxPerSecond;
+          const nextStart = clamp(init.start + dt, 0, init.end - 0.06);
+          drag.hasMutated = true;
+          return { ...note, start: nextStart };
+        }
 
-      if (drag.kind === 'amplitude' || drag.kind === 'sibilant') {
-        if (drag.kind === 'sibilant' && !note.isSibilant) return note;
-        drag.hasMutated = true;
-        return { ...note, gainDb: Math.round(clamp(init.gainDb - dy / 10, -18, 12) * 10) / 10 };
-      }
+        if (drag.kind === 'resize-right') {
+          const dt = dx / pxPerSecond;
+          const nextEnd = Math.max(init.start + 0.06, init.end + dt);
+          drag.hasMutated = true;
+          return { ...note, end: nextEnd };
+        }
 
-      if (drag.kind === 'attack') {
-        drag.hasMutated = true;
-        const baseAtk = init.attackPct ?? 100;
-        const nextAtk = clamp(Math.round(baseAtk - dy * 1.1), 10, 200);
-        const mappedTrans = clamp(Math.round(48 - (nextAtk / 200) * 42), 4, 65);
-        return { ...note, attackPct: nextAtk, transitionMs: mappedTrans };
-      }
+        if (drag.kind === 'modulation') {
+          drag.hasMutated = true;
+          return { ...note, modulationPct: clamp(Math.round(init.modulationPct - dy * 1.4), 0, 220) };
+        }
 
-      if (drag.kind === 'fade') {
-        drag.hasMutated = true;
-        return { ...note, transitionMs: clamp(Math.round(init.transitionMs + dx * 0.5), 4, 80) };
-      }
+        if (drag.kind === 'drift') {
+          drag.hasMutated = true;
+          return { ...note, driftPct: clamp(Math.round(init.driftPct - dy * 1.2), 0, 150) };
+        }
 
-      if (drag.kind === 'transition-smooth') {
-        drag.hasMutated = true;
-        const basePct = init.transitionSmoothPct ?? 50;
-        const nextPct = clamp(Math.round(basePct + dy * 1.15 - dx * 0.25), 0, 100);
-        const mappedMs = Math.round(6 + (nextPct / 100) * 86);
-        return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
-      }
+        if (drag.kind === 'formant') {
+          drag.hasMutated = true;
+          return { ...note, formantShift: Math.round(clamp(init.formantShift - dy / 14, -12, 12) * 10) / 10 };
+        }
 
-      return note;
-    });
+        if (drag.kind === 'amplitude' || drag.kind === 'sibilant') {
+          if (drag.kind === 'sibilant' && !note.isSibilant) return note;
+          drag.hasMutated = true;
+          return { ...note, gainDb: Math.round(clamp(init.gainDb - dy / 10, -18, 12) * 10) / 10 };
+        }
+
+        if (drag.kind === 'attack') {
+          drag.hasMutated = true;
+          const baseAtk = init.attackPct ?? 100;
+          const nextAtk = clamp(Math.round(baseAtk - dy * 1.1), 10, 200);
+          const mappedTrans = clamp(Math.round(48 - (nextAtk / 200) * 42), 4, 65);
+          return { ...note, attackPct: nextAtk, transitionMs: mappedTrans };
+        }
+
+        if (drag.kind === 'fade') {
+          drag.hasMutated = true;
+          return { ...note, transitionMs: clamp(Math.round(init.transitionMs + dx * 0.5), 4, 80) };
+        }
+
+        if (drag.kind === 'transition-smooth') {
+          drag.hasMutated = true;
+          const basePct = init.transitionSmoothPct ?? 20;
+          const nextPct = clamp(Math.round(basePct + dy * 1.15 - dx * 0.25), 0, 100);
+          const mappedMs = Math.round(6 + (nextPct / 100) * 86);
+          return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
+        }
+
+        return note;
+      });
+    }
 
     if (drag.primaryId) {
       const p = updated.find((n) => n.id === drag.primaryId);
@@ -1722,7 +2486,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const rounded = Math.round(p.targetMidi);
           if (rounded !== drag.lastAuditionMidi) {
             drag.lastAuditionMidi = rounded;
-            onAuditionMidi(rounded);
+            onUpdateHoldAudition(rounded);
           }
           setDragLabel({
             x: x + 16,
@@ -1730,7 +2494,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             text: `${midiToNoteName(p.targetMidi)} ${formatCents(getCentsDeviation(p.targetMidi))}`,
           });
         } else if (drag.kind === 'transition-smooth') {
-          const pct = p.transitionSmoothPct ?? 50;
+          const pct = p.transitionSmoothPct ?? 20;
           const desc = pct <= 12 ? 'Gắt' : pct >= 82 ? 'Mềm mượt' : 'Tự nhiên';
           setDragLabel({
             x: x + 16,
@@ -1759,14 +2523,125 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    onStopHoldAudition();
     const drag = dragRef.current;
-    if (drag && drag.kind === 'draw-freehand' && drag.primaryId) {
-      const simplified = simplifyFreehandCurveToNodes(freehandPtsRef.current);
-      if (simplified.length >= 2) {
-        setDraftCurve({ noteId: drag.primaryId, nodes: simplified });
+    if (drag && drag.kind === 'draw-freehand') {
+      const uneditedOffsetAt = (n: PitchNote, tNorm: number) =>
+        clamp(evaluateDisplayedMidi({ ...n, customCurve: undefined }, tNorm) - n.targetMidi, -6, 6);
+
+      if (drag.primaryId) {
+        const note = drag.initialNotes.get(drag.primaryId);
+        if (note && drag.drawPendingAnchor && freehandPtsRef.current.length >= 1) {
+          // Short-click on note in Draw mode -> Vovious anchor point preserving unedited contour endpoints!
+          const clickPt = freehandPtsRef.current[0];
+          const ct = clamp(clickPt.t, 0.02, 0.98);
+          const co = clamp(clickPt.offset, -6, 6);
+          const existing = draftCurve?.noteId === note.id ? [...draftCurve.nodes] : note.customCurve ? [...note.customCurve] : null;
+          if (existing && existing.length >= 2) {
+            const nextNodes = [...existing];
+            const nearIdx = nextNodes.findIndex((nd) => Math.abs(nd.t - ct) < 0.015);
+            if (nearIdx >= 0) {
+              nextNodes[nearIdx] = { ...nextNodes[nearIdx], offset: Number(co.toFixed(3)) };
+            } else {
+              let insIdx = nextNodes.length;
+              for (let i = 0; i < nextNodes.length; i++) {
+                if (nextNodes[i].t > ct) {
+                  insIdx = i;
+                  break;
+                }
+              }
+              nextNodes.splice(insIdx, 0, { t: Number(ct.toFixed(4)), offset: Number(co.toFixed(3)) });
+            }
+            setDraftCurve({ noteId: note.id, nodes: nextNodes });
+          } else {
+            const startOff = Number(uneditedOffsetAt(note, 0).toFixed(3));
+            const endOff = Number(uneditedOffsetAt(note, 1).toFixed(3));
+            setDraftCurve({
+              noteId: note.id,
+              nodes: [
+                { t: 0, offset: startOff },
+                { t: Number(ct.toFixed(4)), offset: Number(co.toFixed(3)) },
+                { t: 1, offset: endOff },
+              ],
+            });
+          }
+        } else {
+          const simplified = simplifyFreehandCurveToNodes(freehandPtsRef.current);
+          if (note && simplified.length >= 2) {
+            // Smooth entry/exit boundary blend when stroke starts or ends inside the note
+            const blended = [...simplified];
+            if (blended[0].t > 0.05) {
+              const entryT = clamp(blended[0].t - 0.04, 0, blended[0].t - 0.01);
+              blended.unshift({ t: Number(entryT.toFixed(4)), offset: Number(uneditedOffsetAt(note, entryT).toFixed(3)) });
+            }
+            if (blended[blended.length - 1].t < 0.95) {
+              const exitT = clamp(blended[blended.length - 1].t + 0.04, blended[blended.length - 1].t + 0.01, 1);
+              blended.push({ t: Number(exitT.toFixed(4)), offset: Number(uneditedOffsetAt(note, exitT).toFixed(3)) });
+            }
+            setDraftCurve({ noteId: drag.primaryId, nodes: blended });
+          } else if (simplified.length >= 2) {
+            setDraftCurve({ noteId: drag.primaryId, nodes: simplified });
+          }
+        }
+        freehandPtsRef.current = [];
+        setFreehandStroke(null);
+      } else if (worldStrokeRef.current.length >= 2) {
+        const sorted = [...worldStrokeRef.current].sort((a, b) => a.time - b.time);
+        const minT = sorted[0].time;
+        const maxT = sorted[sorted.length - 1].time;
+        const sampleMidiAt = (ts: number) => {
+          if (ts <= sorted[0].time) return sorted[0].midi;
+          if (ts >= sorted[sorted.length - 1].time) return sorted[sorted.length - 1].midi;
+          for (let k = 0; k < sorted.length - 1; k++) {
+            if (ts >= sorted[k].time && ts <= sorted[k + 1].time) {
+              const frac = (ts - sorted[k].time) / Math.max(1e-6, sorted[k + 1].time - sorted[k].time);
+              return sorted[k].midi + (sorted[k + 1].midi - sorted[k].midi) * frac;
+            }
+          }
+          return sorted[sorted.length - 1].midi;
+        };
+        const touched: Array<{ noteId: string; curve: CustomCurveNode[] }> = [];
+        for (const n of notes) {
+          if (maxT < n.start || minT > n.end) continue;
+          const ovStart = Math.max(n.start, minT);
+          const ovEnd = Math.min(n.end, maxT);
+          if (ovEnd - ovStart < 0.008) continue;
+          const len = Math.max(0.01, n.end - n.start);
+          const rawCurve: CustomCurveNode[] = [];
+          const steps = Math.max(8, Math.min(64, Math.floor((ovEnd - ovStart) / 0.01) + 2));
+          for (let s = 0; s < steps; s++) {
+            const ts = ovStart + ((ovEnd - ovStart) * s) / (steps - 1);
+            rawCurve.push({
+              t: clamp((ts - n.start) / len, 0, 1),
+              offset: clamp(sampleMidiAt(ts) - n.targetMidi, -6, 6),
+            });
+          }
+          const curve = simplifyFreehandCurveToNodes(rawCurve);
+          if (curve.length >= 2) {
+            if (curve[0].t > 0.05) {
+              const entryT = clamp(curve[0].t - 0.04, 0, curve[0].t - 0.01);
+              curve.unshift({ t: Number(entryT.toFixed(4)), offset: Number(uneditedOffsetAt(n, entryT).toFixed(3)) });
+            }
+            if (curve[curve.length - 1].t < 0.95) {
+              const exitT = clamp(curve[curve.length - 1].t + 0.04, curve[curve.length - 1].t + 0.01, 1);
+              curve.push({ t: Number(exitT.toFixed(4)), offset: Number(uneditedOffsetAt(n, exitT).toFixed(3)) });
+            }
+            touched.push({ noteId: n.id, curve });
+          }
+        }
+        if (touched.length === 1) {
+          setDraftCurve({ noteId: touched[0].noteId, nodes: touched[0].curve });
+        } else if (touched.length > 1) {
+          const map = new Map(touched.map((item) => [item.noteId, item.curve]));
+          const updated = notes.map((n) => (map.has(n.id) ? { ...n, customCurve: map.get(n.id) } : n));
+          onNotesChange(updated, true, 'Vẽ đường cao độ (Vovious)');
+        }
+        worldStrokeRef.current = [];
+        setWorldStroke(null);
+      } else {
+        worldStrokeRef.current = [];
+        setWorldStroke(null);
       }
-      freehandPtsRef.current = [];
-      setFreehandStroke(null);
       dragRef.current = null;
       setDragLabel(null);
       return;
@@ -1777,6 +2652,39 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       setDragLabel(null);
       return;
     }
+    if (drag && drag.kind === 'zoom-drag') {
+      if (!drag.hasMutated) {
+        const factor = drag.altDown ? 0.78 : 1.28;
+        const initSec = drag.startPxPerSec ?? pxPerSecond;
+        const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
+        const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
+        const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
+        const nextPxSec = clamp(initSec * factor, 60, 700);
+        const nextPxSemi = clamp(initSemi * (drag.altDown ? 0.9 : 1.1), 12, 56);
+        onZoomChange(nextPxSec, nextPxSemi);
+        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+        const nextTotalH = NUM_SEMITONES * nextPxSemi;
+        setScrollLeft(
+          clamp(
+            anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
+            0,
+            Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+          )
+        );
+        setScrollTop(
+          clamp(
+            (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
+            0,
+            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+          )
+        );
+      }
+      setIsGrabbing(false);
+      dragRef.current = null;
+      setDragLabel(null);
+      return;
+    }
+    if (isGrabbing) setIsGrabbing(false);
     if (drag && drag.hasMutated) {
       const labelMap: Record<DragKind, string> = {
         'move-pitch': 'Chỉnh cao độ nốt',
@@ -1794,6 +2702,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         'drag-curve-node': 'Chỉnh điểm cao độ',
         'transition-smooth': 'Làm mềm chuyển nốt',
         pan: '',
+        'zoom-drag': '',
         marquee: '',
         scrub: '',
       };
@@ -1808,19 +2717,56 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
-    // Double-click a yellow transition arc to reset glide smoothness to natural (50%)
+    // Double-click in Zoom tool resets/fits view nicely
+    if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
+      const fitPxSec =
+        notes.length > 0
+          ? clamp((viewport.width - KEYBOARD_WIDTH - 40) / Math.max(2.0, duration), 80, 320)
+          : 210;
+      const fitPxSemi = 24;
+      onZoomChange(fitPxSec, fitPxSemi);
+      setScrollLeft(0);
+      if (notes.length > 0) {
+        const avgMidi = notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length;
+        const nextTotalH = NUM_SEMITONES * fitPxSemi;
+        setScrollTop(
+          clamp(
+            (MIDI_MAX - avgMidi) * fitPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
+            0,
+            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+          )
+        );
+      }
+      return;
+    }
+
+    if (tool === 'split') {
+      const seamHit = findAdjacentSeamAt(x, y);
+      if (seamHit) {
+        onMergeNotes(seamHit.leftId, seamHit.rightId);
+        return;
+      }
+      const splitHit = hitTestNote(x, y);
+      if (splitHit) {
+        onSplitNote(splitHit.note.id, screenXToTime(x));
+        return;
+      }
+      return;
+    }
+
+    // Double-click a yellow transition arc to reset glide smoothness to calm natural default (20%)
     if (tool === 'pitch') {
       const transHit = hitTestTransitionArc(x, y);
       if (transHit) {
         const updated = notes.map((n) =>
-          n.id === transHit.rightNote.id ? { ...n, transitionSmoothPct: 50, transitionMs: 28 } : n
+          n.id === transHit.rightNote.id ? { ...n, transitionSmoothPct: 20, transitionMs: 18 } : n
         );
-        onNotesChange(updated, true, 'Khôi phục độ mềm chuyển nốt (50%)');
+        onNotesChange(updated, true, 'Khôi phục chuyển nốt mặc định (20%)');
         return;
       }
     }
 
-    // Double-click a hollow circle node in Draw mode to remove it
+    // Double-click a hollow circle node in Draw mode to remove it (clears curve if <= 2 remain)
     const nodeHit = findCurveNodeAt(x, y);
     if (nodeHit) {
       const baseNodes =
@@ -1833,13 +2779,42 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         baseNodes.splice(nodeHit.index, 1);
         setDraftCurve({ noteId: nodeHit.note.id, nodes: baseNodes });
       } else {
-        setDraftCurve({ noteId: nodeHit.note.id, nodes: [] });
+        clearNoteCurve(nodeHit.note.id);
+      }
+      return;
+    }
+
+    // In Draw tool: double-clicking a curve segment inserts an anchor node and never accidentally snaps targetMidi to scale
+    if (tool === 'draw') {
+      const segHit = findCurveSegmentAt(x, y);
+      if (segHit) {
+        if (draftCurve && draftCurve.noteId !== segHit.note.id) {
+          commitDraftCurve();
+        }
+        const nextNodes = [...segHit.baseNodes];
+        const nearIdx = nextNodes.findIndex((nd) => Math.abs(nd.t - segHit.t) < 0.015);
+        if (nearIdx >= 0) {
+          nextNodes[nearIdx] = { ...nextNodes[nearIdx], offset: Number(clamp(segHit.offset, -6, 6).toFixed(3)) };
+        } else {
+          nextNodes.splice(segHit.insertIndex, 0, {
+            t: Number(clamp(segHit.t, 0, 1).toFixed(4)),
+            offset: Number(clamp(segHit.offset, -6, 6).toFixed(3)),
+          });
+        }
+        setDraftCurve({ noteId: segHit.note.id, nodes: nextNodes });
+        onSelectNotes(new Set([segHit.note.id]));
+        setHoveredCurveInsert(null);
       }
       return;
     }
 
     const hit = hitTestNote(x, y);
-    if (!hit) return;
+    if (!hit) {
+      if (x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT && onDoubleClickEmpty) {
+        onDoubleClickEmpty(Math.max(0, screenXToTime(x)));
+      }
+      return;
+    }
     const target = snapToScale
       ? snapMidiToScale(hit.note.targetMidi, keyRoot, scaleType)
       : Math.round(hit.note.targetMidi);
@@ -1848,11 +2823,39 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     onAuditionMidi(target);
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+  const handleWheelNative = useCallback((e: WheelEvent) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      const nextPxSec = clamp(pxPerSecond * (e.deltaY < 0 ? 1.12 : 0.89), 80, 580);
-      onZoomChange(nextPxSec, pxPerSemitone);
+      const rect = canvas.getBoundingClientRect();
+      const mx = Math.max(KEYBOARD_WIDTH, e.clientX - rect.left);
+      const my = Math.max(RULER_HEIGHT, e.clientY - rect.top);
+      const anchorT = Math.max(0, screenXToTime(mx));
+      const anchorM = screenYToMidi(my);
+      if (e.altKey) {
+        const nextPxSemi = clamp(pxPerSemitone * (e.deltaY < 0 ? 1.12 : 0.89), 12, 56);
+        onZoomChange(pxPerSecond, nextPxSemi);
+        const nextTotalH = NUM_SEMITONES * nextPxSemi;
+        setScrollTop(
+          clamp(
+            (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (my - RULER_HEIGHT),
+            0,
+            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+          )
+        );
+      } else {
+        const nextPxSec = clamp(pxPerSecond * (e.deltaY < 0 ? 1.12 : 0.89), 60, 700);
+        onZoomChange(nextPxSec, pxPerSemitone);
+        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+        setScrollLeft(
+          clamp(
+            anchorT * nextPxSec - (mx - KEYBOARD_WIDTH),
+            0,
+            Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+          )
+        );
+      }
       return;
     }
     if (e.shiftKey) {
@@ -1861,7 +2864,41 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       setScrollLeft((prev) => clamp(prev + e.deltaX, 0, Math.max(0, totalWidth - (viewport.width - KEYBOARD_WIDTH))));
       setScrollTop((prev) => clamp(prev + e.deltaY, 0, Math.max(0, totalHeight - (viewport.height - RULER_HEIGHT))));
     }
-  };
+  }, [duration, onZoomChange, pxPerSecond, pxPerSemitone, screenXToTime, screenYToMidi, totalHeight, totalWidth, viewport.height, viewport.width]);
+
+  const wheelHandlerRef = useRef(handleWheelNative);
+  wheelHandlerRef.current = handleWheelNative;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const listener = (e: WheelEvent) => wheelHandlerRef.current(e);
+    canvas.addEventListener('wheel', listener, { passive: false });
+    return () => canvas.removeEventListener('wheel', listener);
+  }, []);
+
+  const resetFitView = useCallback(() => {
+    const fitPxSec =
+      notes.length > 0
+        ? clamp((viewport.width - KEYBOARD_WIDTH - 40) / Math.max(2.0, duration), 80, 320)
+        : 210;
+    const fitPxSemi = 24;
+    onZoomChange(fitPxSec, fitPxSemi);
+    setScrollLeft(0);
+    if (notes.length > 0) {
+      const avgMidi = notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length;
+      const nextTotalH = NUM_SEMITONES * fitPxSemi;
+      setScrollTop(
+        clamp(
+          (MIDI_MAX - avgMidi) * fitPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
+          0,
+          Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+        )
+      );
+    }
+  }, [duration, notes, onZoomChange, viewport.height, viewport.width]);
+
+  const blobKnobFrac = clamp((blobScale - 0.4) / (2.4 - 0.4), 0, 1);
 
   const showTransitionCursor =
     pointerPos !== null &&
@@ -1874,21 +2911,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     pointerPos !== null &&
     (tool === 'pitch' || (dragRef.current && dragRef.current.kind === 'move-pitch'));
 
-  const cursorClass = showPitchBlobCursor || showTransitionCursor
-    ? 'cursor-none'
-    : hoveredNode
-      ? 'cursor-ns-resize'
-      : tool === 'pan'
-        ? 'cursor-grab active:cursor-grabbing'
-        : tool === 'zoom'
-          ? 'cursor-zoom-in'
-          : tool === 'split' || tool === 'draw'
-            ? 'cursor-crosshair'
-            : tool === 'timing' || tool === 'fade'
-              ? 'cursor-ew-resize'
-              : tool === 'formant' || tool === 'amplitude' || tool === 'modulation' || tool === 'drift'
-                ? 'cursor-ns-resize'
-                : 'cursor-default';
+  const canvasCursor = isGrabbing
+    ? 'grabbing'
+    : showPitchBlobCursor || showTransitionCursor
+      ? 'none'
+      : tool === 'split' && hoverMergeSeam
+        ? 'pointer'
+        : hoveredNode
+          ? 'ns-resize'
+          : tool === 'draw' && hoveredCurveInsert
+            ? 'crosshair'
+            : getToolCursorCss(tool);
 
   return (
     <div
@@ -1899,48 +2932,193 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     >
       <canvas
         ref={canvasRef}
-        style={{ width: viewport.width, height: viewport.height }}
-        className={`block touch-none ${cursorClass}`}
+        style={{ width: viewport.width, height: viewport.height, cursor: canvasCursor }}
+        className="block touch-none"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onPointerLeave={() => setPointerPos(null)}
         onDoubleClick={handleDoubleClick}
-        onWheel={handleWheel}
+        onAuxClick={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
         }}
       />
 
-      {/* Compact Melodyne-style Bottom-Right Zoom Slider Pill */}
+      {/* Authentic Melodyne Bottom-Right Vertical Blob Height Rail + 2-Axis Corner Zoom Grip */}
       <div
-        className={`absolute bottom-2.5 right-3 z-20 flex items-center gap-2 rounded px-2 py-1 border text-[10px] font-mono tabular-nums ${
+        className={`absolute bottom-0 right-0 z-20 flex flex-col items-center border-l ${
           isClassic
-            ? 'border-[#b9bec8] bg-[#e6e8ec]/95 text-[#3b414d] shadow-sm'
-            : 'border-[#2f3440] bg-[#1a1c21]/92 text-[#9aa1b0]'
+            ? 'border-[#9fa4ae] bg-[#cfd2d7]'
+            : 'border-[#2a2e37] bg-[#1a1c21]'
         }`}
+        style={{ width: 20, height: 108 }}
       >
-        <span>H</span>
-        <input
-          type="range"
-          aria-label="Zoom ngang"
-          min={80}
-          max={580}
-          value={Math.round(pxPerSecond)}
-          onChange={(e) => onZoomChange(Number(e.target.value), pxPerSemitone)}
-          className="studio-slider w-16"
-        />
-        <span>V</span>
-        <input
-          type="range"
-          aria-label="Zoom dọc"
-          min={14}
-          max={42}
-          value={Math.round(pxPerSemitone)}
-          onChange={(e) => onZoomChange(pxPerSecond, Number(e.target.value))}
-          className="studio-slider w-14"
-        />
+        {/* Wavy 3-line + diamond icon */}
+        <div
+          className="flex h-6 w-full items-center justify-center cursor-ns-resize"
+          title="Độ cao nốt (kéo lên/xuống, nháy đúp để đặt lại)"
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setBlobScale(1.0);
+          }}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M2.5 4.2C4.3 2.5 5.8 5.9 7.8 4.2C9.5 2.7 11.2 4.2 13.5 4.2"
+              stroke={isClassic ? '#5e636d' : '#9aa1b0'}
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+            <path
+              d="M2.5 7.4C4.3 5.7 5.8 9.1 7.8 7.4C9.5 5.9 11.2 7.4 13.5 7.4"
+              stroke={isClassic ? '#5e636d' : '#9aa1b0'}
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+            <path
+              d="M2.5 10.6C4.3 8.9 5.8 12.3 7.8 10.6C9.5 9.1 11.2 10.6 13.5 10.6"
+              stroke={isClassic ? '#5e636d' : '#9aa1b0'}
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+            <path
+              d="M4.6 8.3L7.1 10.8L4.6 13.3L2.1 10.8Z"
+              fill={isClassic ? '#5e636d' : '#d8dde7'}
+            />
+          </svg>
+        </div>
+
+        {/* Vertical Blob Height Slider Track + Solid Round Knob */}
+        <div
+          className="relative flex flex-1 w-full items-center justify-center cursor-ns-resize touch-none"
+          title={`Độ cao nốt: ${Math.round(blobScale * 100)}% (nháy đúp để đặt lại)`}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relY = clamp((e.clientY - rect.top - 6) / Math.max(1, rect.height - 12), 0, 1);
+            const nextScale = clamp(0.4 + (1 - relY) * 2.0, 0.4, 2.4);
+            setBlobScale(nextScale);
+            blobSliderDragRef.current = { startY: e.clientY, initScale: nextScale };
+          }}
+          onPointerMove={(e) => {
+            if (!blobSliderDragRef.current) return;
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relY = clamp((e.clientY - rect.top - 6) / Math.max(1, rect.height - 12), 0, 1);
+            const nextScale = clamp(0.4 + (1 - relY) * 2.0, 0.4, 2.4);
+            setBlobScale(nextScale);
+          }}
+          onPointerUp={(e) => {
+            if (!blobSliderDragRef.current) return;
+            e.stopPropagation();
+            blobSliderDragRef.current = null;
+          }}
+          onPointerCancel={() => {
+            blobSliderDragRef.current = null;
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setBlobScale(1.0);
+          }}
+        >
+          <div
+            className="absolute w-[1.5px] rounded-full"
+            style={{
+              top: 6,
+              bottom: 6,
+              backgroundColor: isClassic ? '#6f747e' : '#5f6778',
+            }}
+          />
+          <div
+            className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform"
+            style={{
+              width: 9,
+              height: 9,
+              top: `calc(6px + (100% - 12px) * ${1 - blobKnobFrac})`,
+              backgroundColor: isClassic ? '#14171c' : '#f0f3f8',
+              boxShadow: isClassic ? '0 0 0 1px rgba(255,255,255,0.4)' : '0 0 0 1px rgba(0,0,0,0.45)',
+            }}
+          />
+        </div>
+
+        {/* Bottom-right Corner 2-Axis Zoom Grip (◄ | ▼ ►) */}
+        <div
+          className={`flex h-5 w-full items-center justify-center border-t cursor-move touch-none ${
+            isClassic
+              ? 'border-[#9fa4ae] bg-[#c7cbd1] hover:bg-[#bcc1c9]'
+              : 'border-[#2a2e37] bg-[#16181d] hover:bg-[#232730]'
+          }`}
+          title="Zoom ngang/dọc (kéo để phóng to/thu nhỏ, nháy đúp để vừa khung)"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            const midX = KEYBOARD_WIDTH + (viewport.width - KEYBOARD_WIDTH) * 0.5;
+            const midY = RULER_HEIGHT + (viewport.height - RULER_HEIGHT) * 0.5;
+            cornerDragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              initPxSec: pxPerSecond,
+              initPxSemi: pxPerSemitone,
+              centerTime: Math.max(0, screenXToTime(midX)),
+              centerMidi: screenYToMidi(midY),
+            };
+          }}
+          onPointerMove={(e) => {
+            const cd = cornerDragRef.current;
+            if (!cd) return;
+            e.stopPropagation();
+            const dx = e.clientX - cd.startX;
+            const dy = e.clientY - cd.startY;
+            const nextPxSec = clamp(cd.initPxSec * Math.exp(dx * 0.008), 60, 700);
+            const nextPxSemi = clamp(cd.initPxSemi * Math.exp(-dy * 0.008), 12, 56);
+            onZoomChange(nextPxSec, nextPxSemi);
+            const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+            const nextTotalH = NUM_SEMITONES * nextPxSemi;
+            setScrollLeft(
+              clamp(
+                cd.centerTime * nextPxSec - (viewport.width - KEYBOARD_WIDTH) * 0.5,
+                0,
+                Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+              )
+            );
+            setScrollTop(
+              clamp(
+                (MIDI_MAX - cd.centerMidi + 0.5) * nextPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
+                0,
+                Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+              )
+            );
+          }}
+          onPointerUp={(e) => {
+            if (!cornerDragRef.current) return;
+            e.stopPropagation();
+            cornerDragRef.current = null;
+          }}
+          onPointerCancel={() => {
+            cornerDragRef.current = null;
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            resetFitView();
+          }}
+        >
+          <svg width="16" height="16" viewBox="0 0 18 18" fill="none">
+            {/* Vertical stem with crisp white outline */}
+            <path d="M9 6.5V15" stroke={isClassic ? '#fff' : '#000'} strokeWidth="3.2" strokeLinecap="round" />
+            <path d="M9 6.5V15" stroke={isClassic ? '#111' : '#e6eaf2'} strokeWidth="1.6" strokeLinecap="round" />
+            {/* Top downward triangle */}
+            <path d="M5.5 3.2H12.5L9 7.2L5.5 3.2Z" fill={isClassic ? '#111' : '#e6eaf2'} stroke={isClassic ? '#fff' : '#000'} strokeWidth="0.9" />
+            {/* Left arrow */}
+            <path d="M5.2 6.8L1.8 9.8L5.2 12.8V6.8Z" fill={isClassic ? '#111' : '#e6eaf2'} stroke={isClassic ? '#fff' : '#000'} strokeWidth="0.8" />
+            {/* Right arrow */}
+            <path d="M12.8 6.8L16.2 9.8L12.8 12.8V6.8Z" fill={isClassic ? '#111' : '#e6eaf2'} stroke={isClassic ? '#fff' : '#000'} strokeWidth="0.8" />
+          </svg>
+        </div>
       </div>
 
       {/* Authentic Melodyne Pitch-Blob Cursor Icon */}
@@ -1990,8 +3168,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       {draftCurve && (() => {
         const dn = notes.find((n) => n.id === draftCurve.noteId);
         if (!dn) return null;
-        const rightX = clamp(timeToScreenX(dn.end) - 20, KEYBOARD_WIDTH + 8, viewport.width - 78);
-        const topY = clamp(midiToScreenY(dn.targetMidi) - Math.max(46, pxPerSemitone * 2.1), RULER_HEIGHT + 8, viewport.height - 60);
+        const bw = Math.max(12, (dn.end - dn.start) * pxPerSecond);
+        const nx1 = timeToScreenX(dn.start);
+        const lastX = draftCurve.nodes.length > 0 ? nx1 + draftCurve.nodes[draftCurve.nodes.length - 1].t * bw : timeToScreenX(dn.end);
+        let minY = midiToScreenY(dn.targetMidi);
+        for (const nd of draftCurve.nodes) {
+          minY = Math.min(minY, midiToScreenY(dn.targetMidi + nd.offset));
+        }
+        const rightX = clamp(lastX - 14, KEYBOARD_WIDTH + 8, viewport.width - 78);
+        const topY = clamp(minY - 40, RULER_HEIGHT + 8, viewport.height - 60);
         return (
           <div
             className="absolute z-30 flex items-center rounded-[3px] border border-[#23252c] bg-[#3a3c42]/95 shadow-xl overflow-hidden"
