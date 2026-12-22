@@ -15,8 +15,8 @@ export interface GeneratedVstFile {
   content: string;
 }
 
-export const LATEST_VST_VERSION = '1.2.6';
-export const LATEST_PLUGIN_CODE = 'ML27';
+export const LATEST_VST_VERSION = '1.2.8';
+export const LATEST_PLUGIN_CODE = 'ML29';
 
 function sanitizeIdentifier(raw: string): string {
   const cleaned = raw
@@ -291,15 +291,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: \${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Node.js (for auto version bump)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
+          package-manager-cache: false
 
       - name: Auto-bump version & detect CMake source directory
         id: meta
@@ -310,12 +311,18 @@ jobs:
           else
             SRC_DIR="."
           fi
+          CUR_VER=$(grep -Eo 'project\\(${targetName} VERSION [0-9]+\\.[0-9]+\\.[0-9]+\\)' "\${SRC_DIR}/CMakeLists.txt" | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' || true)
+          if [ -z "$CUR_VER" ]; then CUR_VER="${version}"; fi
+          PREV_VER=""
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            PREV_VER=$(git show "HEAD~1:\${SRC_DIR}/CMakeLists.txt" 2>/dev/null | grep -Eo 'project\\(${targetName} VERSION [0-9]+\\.[0-9]+\\.[0-9]+\\)' | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' || true)
+          fi
           BUMP_TYPE="\${{ github.event.inputs.bump_type }}"
           if [ -z "$BUMP_TYPE" ]; then BUMP_TYPE="patch"; fi
-          if [[ "\${{ github.ref }}" == refs/tags/v* ]] || [ "$BUMP_TYPE" = "none" ]; then
-            VER=$(grep -Eo 'project\\(${targetName} VERSION [0-9]+\\.[0-9]+\\.[0-9]+\\)' "\${SRC_DIR}/CMakeLists.txt" | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+' || true)
-            if [ -z "$VER" ]; then VER="${version}"; fi
+          if [[ "\${{ github.ref }}" == refs/tags/v* ]] || [ "$BUMP_TYPE" = "none" ] || { [ "\${{ github.event_name }}" = "push" ] && [ -n "$PREV_VER" ] && [ "$CUR_VER" != "$PREV_VER" ]; }; then
+            VER="$CUR_VER"
             DID_BUMP="false"
+            echo "Using exact version v\${VER} (no auto-bump)."
           else
             if [ -f "scripts/bump-version.mjs" ]; then
               node scripts/bump-version.mjs "--\${BUMP_TYPE}"
@@ -336,10 +343,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -u
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): auto-bump ${targetName} to v\${{ steps.meta.outputs.version }} [skip ci]"
-            git push origin "HEAD:\${{ github.ref_name }}" || echo "::warning::Could not push auto-bump commit back to \${{ github.ref_name }}"
+            if ! git push origin "HEAD:\${{ github.ref_name }}"; then
+              echo "::notice::Skipped pushing auto-bump commit back to \${{ github.ref_name }}. To enable auto-push, set repo Settings -> Actions -> General -> Workflow permissions to Read and write."
+            fi
           fi
 
       - name: Configure CMake (JUCE 7.0.12${isAra ? ' + ARA_SDK 2.2.0' : ''})
@@ -362,7 +371,7 @@ jobs:
           ls -la "$PKG_DIR"
 
       - name: Upload \${{ steps.meta.outputs.pkg_name }}.zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: \${{ steps.meta.outputs.pkg_name }}
           path: dist/\${{ steps.meta.outputs.pkg_name }}/

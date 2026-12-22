@@ -1007,7 +1007,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addSeparator();
         m.addItem(35, "Keyboard Shortcuts...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.6 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.8 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Space (Solo OFF): Play/Stop with Cubase music", false);
         m.addItem(48, "Space (Solo ON): Solo vocal inside VST3", false);
@@ -3629,7 +3629,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText("studio", rx - 83, 0, 37, my, juce::Justification::centredLeft);
         g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
         g.setFont(juce::Font(9.5f, juce::Font::plain));
-        g.drawText("v1.2.6", rx - 46, 0, 38, my, juce::Justification::centredRight);
+        g.drawText("v1.2.8", rx - 46, 0, 38, my, juce::Justification::centredRight);
     }
 
     // 2. Main Toolbar (42px)
