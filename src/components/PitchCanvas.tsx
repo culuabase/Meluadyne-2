@@ -732,7 +732,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     // 2.8. Melodyne Gray Metallic Note Target Boxes & Vertical Cut Lines (Pitch & Split tools)
-    if (showOriginalNotes && (tool === 'pitch' || tool === 'split')) {
+    if (tool === 'pitch' || tool === 'split') {
       const boxH = Math.max(10, pxPerSemitone);
       const cutExt = Math.max(9, pxPerSemitone * 0.52);
       for (const note of notes) {
@@ -804,13 +804,20 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         !isBypassed &&
         !isMidiInScale(Math.round(note.targetMidi), keyRoot, scaleType);
 
-      // Unclipped Melodyne-style ghost original blob outline when dragged vertically off origMidi
-      if (showOriginalNotes && !isBypassed && !note.isSibilant && Math.abs(note.targetMidi - note.origMidi) > 0.08) {
+      // Unclipped Melodyne-style gray original reference blob (pitch & timing) when moved off original position
+      const movedPitch = Math.abs(note.targetMidi - note.origMidi) > 0.04;
+      const movedTime =
+        Math.abs(note.start - note.origStart) > 0.008 || Math.abs(note.end - note.origEnd) > 0.008;
+      if (showOriginalNotes && !isBypassed && !note.isSibilant && (movedPitch || movedTime)) {
+        const origX = timeToScreenX(note.origStart);
+        const origBw = Math.max(12, (note.origEnd - note.origStart) * pxPerSecond);
         const origCy = midiToScreenY(note.origMidi);
         ctx.save();
-        traceOrganicBlobPath(ctx, x, bw, origCy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
-        ctx.strokeStyle = isClassic ? 'rgba(72, 10, 14, 0.72)' : 'rgba(255, 210, 180, 0.36)';
-        ctx.lineWidth = 1.1;
+        traceOrganicBlobPath(ctx, origX, origBw, origCy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
+        ctx.fillStyle = isClassic ? 'rgba(107, 114, 128, 0.16)' : 'rgba(148, 163, 184, 0.14)';
+        ctx.fill();
+        ctx.strokeStyle = isClassic ? 'rgba(82, 88, 102, 0.78)' : 'rgba(154, 163, 178, 0.70)';
+        ctx.lineWidth = 1.15;
         ctx.stroke();
         ctx.restore();
       }

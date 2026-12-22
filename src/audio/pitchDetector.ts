@@ -88,7 +88,7 @@ function detectYinPitch(
   }
 
   if (tauEstimate === -1) {
-    if (globalMinVal < 0.34) {
+    if (globalMinVal < 0.45) {
       tauEstimate = globalMinTau;
     } else {
       return { freq: 0, confidence: Math.max(0, 1 - globalMinVal) };
@@ -311,9 +311,10 @@ export function analyzeMonoSamples(
 ): AudioAnalysisResult {
 
   const hopSize = Math.round(sampleRate * 0.005); // 5ms hop for crisp Melodyne micro-detail
-  const windowSize = Math.min(2048, Math.pow(2, Math.ceil(Math.log2(sampleRate * 0.028))));
+  const windowSize = Math.min(2400, Math.max(1024, Math.round(sampleRate * 0.038)));
 
   const frames: FramePitch[] = [];
+  const activeRms: number[] = [];
   let maxRms = 0;
 
   for (let offset = 0; offset + windowSize < mono.length; offset += hopSize) {
@@ -328,6 +329,7 @@ export function analyzeMonoSamples(
     }
     const rms = Math.sqrt(sumSq / windowSize);
     if (rms > maxRms) maxRms = rms;
+    if (rms > 0.00003) activeRms.push(rms);
     frames.push({
       time: (offset + windowSize * 0.5) / sampleRate,
       freq: 0,
@@ -338,16 +340,25 @@ export function analyzeMonoSamples(
     });
   }
 
-  const rmsThreshold = Math.max(0.0004, maxRms * 0.008);
+  const absMinRms = 0.00005;
+  let rmsThreshold = Math.max(absMinRms, maxRms * 0.0018);
+  if (activeRms.length >= 12) {
+    activeRms.sort((a, b) => a - b);
+    const floorEst = activeRms[Math.floor(activeRms.length * 0.1)];
+    rmsThreshold = Math.max(absMinRms, Math.min(Math.max(absMinRms, maxRms * 0.0055), floorEst * 0.25));
+  }
+  const hissGuardRms = Math.max(0.003, maxRms * 0.02);
+  const startRms = rmsThreshold * 0.7;
+  const sustainRms = rmsThreshold * 0.4;
 
   const totalFrames = frames.length;
   const progressStep = Math.max(1, Math.floor(totalFrames / 20));
   for (let i = 0; i < totalFrames; i++) {
     const f = frames[i];
-    if (f.rms >= rmsThreshold * 0.75) {
+    if (f.rms >= sustainRms && !(f.rms < hissGuardRms && f.zcr >= 0.24)) {
       const offset = i * hopSize;
-      const res = detectYinPitch(mono, offset, windowSize, sampleRate, 72, 1050, 0.24);
-      if (res.freq >= 72 && res.freq <= 1050 && res.confidence > 0.32) {
+      const res = detectYinPitch(mono, offset, windowSize, sampleRate, 72, 1050, 0.2);
+      if (res.freq >= 72 && res.freq <= 1050 && res.confidence > 0.54) {
         const midi = freqToMidi(res.freq);
         if (midi >= MIDI_MIN - 2 && midi <= MIDI_MAX + 2) {
           f.freq = res.freq;
@@ -407,7 +418,8 @@ export function analyzeMonoSamples(
 
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
-    if (f.midi > 0 && f.rms >= rmsThreshold * 0.75) {
+    const activeFloor = current.length === 0 ? startRms : sustainRms;
+    if (f.midi > 0 && f.rms >= activeFloor) {
       if (current.length === 0) {
         current.push(f);
         gapFrames = 0;

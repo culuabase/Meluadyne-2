@@ -4080,7 +4080,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         }
 
         // 6. Melodyne Gray Metallic Target Boxes (Pitch & Split tools) & Vertical Cut Lines
-        if (showOriginalNotes && (activeTool == ToolMode::Pitch || activeTool == ToolMode::Split)) {
+        if (activeTool == ToolMode::Pitch || activeTool == ToolMode::Split) {
             const float boxH = std::max(10.0f, laneH);
             const float cutExt = std::max(9.0f, laneH * 0.52f);
             for (size_t i = 0; i < notes.size(); ++i) {
@@ -4145,13 +4145,21 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             const bool isOut = !isChromatic && !b.isSibilant && !isBypassed
                 && !toneblob::OfflinePitchEngine::isMidiInScale(static_cast<int>(std::round(b.targetMidi)), params.keyRoot, params.scale);
 
-            // Unclipped Melodyne-style ghost original blob outline when dragged vertically off origMidi
-            if (showOriginalNotes && !isBypassed && !b.isSibilant && std::abs(b.targetMidi - b.origMidi) > 0.08f) {
+            // Unclipped Melodyne-style gray original reference blob (pitch & timing) when moved off original position
+            const bool movedPitch = std::abs(b.targetMidi - b.origMidi) > 0.04f;
+            const bool movedTime = std::abs(b.startSample - b.origStartSample) > static_cast<int64_t>(sr * 0.008)
+                                || std::abs(b.endSample - b.origEndSample) > static_cast<int64_t>(sr * 0.008);
+            if (showOriginalNotes && !isBypassed && !b.isSibilant && (movedPitch || movedTime)) {
+                const float origX1 = timeToScreenX(static_cast<double>(b.origStartSample) / sr, plot);
+                const float origX2 = timeToScreenX(static_cast<double>(b.origEndSample) / sr, plot);
+                const float origBw = std::max(10.0f, origX2 - origX1);
                 const float origCy = midiToScreenY(b.origMidi, plot);
                 juce::Path ghostBlob;
-                drawOrganicBlobPath(ghostBlob, x1, bw, origCy, maxHalfH, b.envPeaks, gainScale, flatL[i], flatR[i]);
-                g.setColour(isClassic ? juce::Colour(0xb8480a0e) : juce::Colour(0x5cffd2b4));
-                g.strokePath(ghostBlob, juce::PathStrokeType(1.1f));
+                drawOrganicBlobPath(ghostBlob, origX1, origBw, origCy, maxHalfH, b.envPeaks, gainScale, flatL[i], flatR[i]);
+                g.setColour(isClassic ? juce::Colour(0x286b7280) : juce::Colour(0x2494a3b8));
+                g.fillPath(ghostBlob);
+                g.setColour(isClassic ? juce::Colour(0xc8525866) : juce::Colour(0xb09aa3b2));
+                g.strokePath(ghostBlob, juce::PathStrokeType(1.15f));
             }
 
             juce::Path blob;
@@ -4312,7 +4320,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         {
             // Optional faint unclipped original pitch curve when drift/modulation/customCurve is edited
             for (size_t i = 0; i < notes.size(); ++i) {
-                if (isBypassed) continue;
+                if (!showOriginalNotes || isBypassed) continue;
                 const auto& b = notes[i];
                 const bool isDraftNote = (static_cast<int>(i) == draftCurveNoteIndex);
                 const bool hasCurveEdit = isDraftNote || (b.customCurve.size() >= 2);

@@ -332,36 +332,42 @@ float OfflinePitchEngine::detectYinLinear(const float* data, int windowSize, dou
     const int maxLag = std::min(windowSize / 2 - 1, static_cast<int>(sampleRate / 72.0));
     if (maxLag <= minLag) return 0.0f;
 
-    float sumSq = 0.0f;
-    for (int i = 0; i < windowSize; ++i) sumSq += data[i] * data[i];
-    if (std::sqrt(sumSq / static_cast<float>(windowSize)) < 0.0003f) return 0.0f;
+    double sumSq = 0.0;
+    for (int i = 0; i < windowSize; ++i) {
+        const double v = static_cast<double>(data[i]);
+        sumSq += v * v;
+    }
+    if (std::sqrt(sumSq / static_cast<double>(windowSize)) < 0.00004) return 0.0f;
 
     if (static_cast<int>(cmndf.size()) <= maxLag) cmndf.resize(static_cast<size_t>(maxLag + 1), 1.0f);
     cmndf[0] = 1.0f;
-    float runningSum = 0.0f;
+    double runningSum = 0.0;
     const int corrWin = windowSize / 2;
+    const int stride = (sampleRate > 64000.0) ? 4 : (sampleRate > 32000.0) ? 2 : 1;
     for (int tau = 1; tau <= maxLag; ++tau) {
-        float sum = 0.0f;
-        for (int i = 0; i < corrWin; ++i) {
-            const float d = data[i] - data[i + tau];
+        double sum = 0.0;
+        for (int i = 0; i < corrWin; i += stride) {
+            const double d = static_cast<double>(data[i]) - static_cast<double>(data[i + tau]);
             sum += d * d;
         }
         runningSum += sum;
-        cmndf[static_cast<size_t>(tau)] = runningSum > 1e-12f ? (sum * static_cast<float>(tau)) / runningSum : 1.0f;
+        cmndf[static_cast<size_t>(tau)] = runningSum > 1e-20
+            ? static_cast<float>((sum * static_cast<double>(tau)) / runningSum)
+            : 1.0f;
     }
 
-    // Prefer first clear harmonic valley below 0.16; otherwise pick deepest valley below 0.34 for soft/breathy vocals
+    // Prefer first clear harmonic valley below 0.18; otherwise pick deepest valley below 0.45 for soft/breathy vocals
     int tauEst = -1;
     for (int tau = minLag; tau <= maxLag; ++tau) {
-        if (cmndf[static_cast<size_t>(tau)] < 0.16f) {
+        if (cmndf[static_cast<size_t>(tau)] < 0.18f) {
             while (tau + 1 <= maxLag && cmndf[static_cast<size_t>(tau + 1)] < cmndf[static_cast<size_t>(tau)]) ++tau;
             tauEst = tau;
             break;
         }
     }
     if (tauEst < 0) {
-        float bestVal = 0.34f;
-        for (int tau = minLag; tau < maxLag; ++tau) {
+        float bestVal = 0.45f;
+        for (int tau = minLag + 1; tau < maxLag; ++tau) {
             const float v = cmndf[static_cast<size_t>(tau)];
             if (v < bestVal && v <= cmndf[static_cast<size_t>(tau - 1)] && v <= cmndf[static_cast<size_t>(tau + 1)]) {
                 bestVal = v;
@@ -400,7 +406,8 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     }
 
     const int hop = std::max(64, static_cast<int>(sampleRate * 0.005)); // 5ms hop for crisp Melodyne micro-detail
-    const int win = std::min(1536, std::max(1024, static_cast<int>(sampleRate * 0.028)));
+    // 38ms window gives >=2 full periods for low male vocals (80-130 Hz) even at 48 kHz
+    const int win = std::min(2400, std::max(1024, static_cast<int>(sampleRate * 0.038)));
 
     struct Frame {
         int64_t pos = 0;
@@ -416,33 +423,39 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     float maxRms = 0.0f;
 
     for (int64_t pos = 0; pos + win < numSamples; pos += hop) {
-        float sumSq = 0.0f;
+        double sumSq = 0.0;
         int zc = 0;
         float prev = clean[static_cast<size_t>(pos)];
         for (int i = 0; i < win; ++i) {
             const float s = clean[static_cast<size_t>(pos + i)];
-            sumSq += s * s;
+            sumSq += static_cast<double>(s) * static_cast<double>(s);
             if ((s >= 0.0f && prev < 0.0f) || (s < 0.0f && prev >= 0.0f)) zc++;
             prev = s;
         }
-        const float rms = std::sqrt(sumSq / static_cast<float>(win));
+        const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(win)));
         if (rms > maxRms) maxRms = rms;
-        if (rms > 0.00035f) activeRms.push_back(rms);
+        if (rms > 0.00003f) activeRms.push_back(rms);
         frames.push_back({ pos, 0.0f, rms, static_cast<float>(zc) / static_cast<float>(win) });
     }
 
-    // Sensitive adaptive vocal floor: preserves soft verses, breaths, whispers & quiet tails instead of skipping them
-    float rmsThreshold = std::max(0.0004f, maxRms * 0.008f);
-    if (activeRms.size() >= 10) {
-        const size_t pIdx = activeRms.size() * 25 / 100;
+    // Ultra-sensitive adaptive vocal floor (down to ~ -86 dBFS) so quiet verses, whispers, soft pickups & tails are analyzed
+    constexpr float kAbsMinRms = 0.00005f;
+    float rmsThreshold = std::max(kAbsMinRms, maxRms * 0.0018f);
+    if (activeRms.size() >= 12) {
+        const size_t pIdx = activeRms.size() * 10 / 100;
         std::nth_element(activeRms.begin(), activeRms.begin() + static_cast<std::ptrdiff_t>(pIdx), activeRms.end());
         const float floorEst = activeRms[pIdx];
-        rmsThreshold = std::clamp(floorEst * 0.14f, 0.0004f, std::max(0.0004f, maxRms * 0.020f));
+        rmsThreshold = std::clamp(floorEst * 0.25f, kAbsMinRms, std::max(kAbsMinRms, maxRms * 0.0055f));
     }
+    const float hissGuardRms = std::max(0.003f, maxRms * 0.020f);
+    const float startRms = rmsThreshold * 0.70f;
+    const float sustainRms = rmsThreshold * 0.40f;
 
     std::vector<float> cmndf(static_cast<size_t>(win / 2 + 2), 1.0f);
     for (auto& f : frames) {
-        if (f.rms < rmsThreshold * 0.85f) continue;
+        if (f.rms < sustainRms) continue;
+        // Skip pure unvoiced hiss/sibilance on very quiet frames so noise floor doesn't spawn false notes
+        if (f.rms < hissGuardRms && f.zcr >= 0.24f) continue;
         const float hz = detectYinLinear(clean.data() + f.pos, win, sampleRate, cmndf);
         if (hz >= 72.0f && hz <= 1050.0f) {
             const float m = freqToMidi(hz);
@@ -450,7 +463,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         }
     }
 
-    // Pass 1: Explicit octave-fold & extreme glitch correction (never erase real vocal scoops/overshoots!)
+    // Pass 1: Explicit octave-fold (12st/24st) & extreme glitch correction (never erase real vocal scoops/overshoots!)
     std::vector<float> smoothMidi(frames.size(), 0.0f);
     std::vector<float> nb;
     nb.reserve(9);
@@ -468,7 +481,9 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         if (nb.size() >= 3) {
             const float med = calcMedianInPlace(nb);
             const float diff = frames[i].midi - med;
-            if (diff > 8.5f && std::abs(diff - 12.0f) < 2.6f) smoothMidi[i] = frames[i].midi - 12.0f;
+            if (diff > 20.5f && std::abs(diff - 24.0f) < 3.0f) smoothMidi[i] = frames[i].midi - 24.0f;
+            else if (diff < -20.5f && std::abs(diff + 24.0f) < 3.0f) smoothMidi[i] = frames[i].midi + 24.0f;
+            else if (diff > 8.5f && std::abs(diff - 12.0f) < 2.6f) smoothMidi[i] = frames[i].midi - 12.0f;
             else if (diff < -8.5f && std::abs(diff + 12.0f) < 2.6f) smoothMidi[i] = frames[i].midi + 12.0f;
             else if (std::abs(diff) > 6.5f) smoothMidi[i] = med;
         }
@@ -479,16 +494,18 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     int gapCount = 0;
 
     auto commit = [&]() {
-        if (current.size() >= 4) {
+        float segPeakRms = 0.0f;
+        for (const auto& f : current) segPeakRms = std::max(segPeakRms, f.rms);
+        const size_t minSegFrames = (segPeakRms < maxRms * 0.012f) ? 6 : 4;
+        if (current.size() >= minSegFrames) {
             const size_t tStart = std::min(current.size() - 1, static_cast<size_t>(current.size() * 0.14f));
             const size_t tEnd = std::max(tStart + 1, static_cast<size_t>(current.size() * 0.88f));
             std::vector<float> stableMidis;
             stableMidis.reserve(tEnd - tStart);
-            float maxSegRms = 0.001f;
+            float maxSegRms = std::max(0.00008f, segPeakRms);
             float zcrSum = 0.0f;
             for (size_t i = tStart; i < tEnd; ++i) stableMidis.push_back(current[i].midi);
             for (const auto& f : current) {
-                maxSegRms = std::max(maxSegRms, f.rms);
                 zcrSum += f.zcr;
             }
 
@@ -545,7 +562,8 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     tail.reserve(9);
     int jumpConfirm = 0;
     for (const auto& f : frames) {
-        if (f.midi > 0.0f && f.rms >= rmsThreshold * 0.85f) {
+        const float activeFloor = current.empty() ? startRms : sustainRms;
+        if (f.midi > 0.0f && f.rms >= activeFloor) {
             if (current.empty()) {
                 current.push_back(f);
                 gapCount = 0;
