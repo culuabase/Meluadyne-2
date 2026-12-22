@@ -303,10 +303,12 @@ export function recomputeNoteSlice(
 /**
  * Full offline monophonic vocal analysis producing Melodyne-style note blobs.
  */
-export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
-  const mono = extractMonoChannel(buffer);
-  const sampleRate = buffer.sampleRate;
-  const duration = buffer.duration;
+export function analyzeMonoSamples(
+  mono: Float32Array,
+  sampleRate: number,
+  duration: number,
+  onProgress?: (pct: number) => void
+): AudioAnalysisResult {
 
   const hopSize = Math.round(sampleRate * 0.005); // 5ms hop for crisp Melodyne micro-detail
   const windowSize = Math.min(2048, Math.pow(2, Math.ceil(Math.log2(sampleRate * 0.028))));
@@ -338,18 +340,24 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
 
   const rmsThreshold = Math.max(0.0004, maxRms * 0.008);
 
-  for (let i = 0; i < frames.length; i++) {
+  const totalFrames = frames.length;
+  const progressStep = Math.max(1, Math.floor(totalFrames / 20));
+  for (let i = 0; i < totalFrames; i++) {
     const f = frames[i];
-    if (f.rms < rmsThreshold * 0.75) continue;
-    const offset = i * hopSize;
-    const res = detectYinPitch(mono, offset, windowSize, sampleRate, 72, 1050, 0.24);
-    if (res.freq >= 72 && res.freq <= 1050 && res.confidence > 0.32) {
-      const midi = freqToMidi(res.freq);
-      if (midi >= MIDI_MIN - 2 && midi <= MIDI_MAX + 2) {
-        f.freq = res.freq;
-        f.midi = midi;
-        f.confidence = res.confidence;
+    if (f.rms >= rmsThreshold * 0.75) {
+      const offset = i * hopSize;
+      const res = detectYinPitch(mono, offset, windowSize, sampleRate, 72, 1050, 0.24);
+      if (res.freq >= 72 && res.freq <= 1050 && res.confidence > 0.32) {
+        const midi = freqToMidi(res.freq);
+        if (midi >= MIDI_MIN - 2 && midi <= MIDI_MAX + 2) {
+          f.freq = res.freq;
+          f.midi = midi;
+          f.confidence = res.confidence;
+        }
       }
+    }
+    if (onProgress && (i + 1) % progressStep === 0) {
+      onProgress(Math.min(95, Math.round(((i + 1) / totalFrames) * 95)));
     }
   }
 
@@ -529,10 +537,23 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
   // Compute global timeline waveform peaks for background reference strip
   const globalPeaks = buildWaveformPeaks(mono, sampleRate, 0, duration, 480);
 
+  if (onProgress) onProgress(100);
+
   return {
     notes,
     duration,
     sampleRate,
     peaks: globalPeaks,
   };
+}
+
+/**
+ * Full offline monophonic vocal analysis producing Melodyne-style note blobs.
+ */
+export function analyzeAudioBuffer(
+  buffer: AudioBuffer,
+  onProgress?: (pct: number) => void
+): AudioAnalysisResult {
+  const mono = extractMonoChannel(buffer);
+  return analyzeMonoSamples(mono, buffer.sampleRate, buffer.duration, onProgress);
 }

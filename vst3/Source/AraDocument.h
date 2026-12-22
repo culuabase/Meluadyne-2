@@ -158,6 +158,8 @@ private:
     ToneBlobARAAudioSource::NotesPtr cachedNotes;
     ToneBlobARAAudioSource::AudioPtr cachedAudio;
     ToneBlobARAAudioSource* cachedSourcePtr = nullptr;
+    ToneBlobARAAudioSource* cachedNotesOwner = nullptr;
+    ToneBlobARAAudioSource* cachedAudioOwner = nullptr;
 
     // Audio-thread playback state (prevents buzzing on stop & clicks on seek/stop)
     bool wasRenderingRegions = false;

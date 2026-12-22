@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { generateDemoVocalBuffer, getDemoMetadata } from './audio/demoSynth';
 import {
-  analyzeAudioBuffer,
+  analyzeMonoSamples,
   extractMonoChannel,
   recomputeNoteSlice,
 } from './audio/pitchDetector';
@@ -22,6 +22,7 @@ import { AppearanceModal } from './components/AppearanceModal';
 import { VstExportModal } from './components/VstExportModal';
 import {
   AlgorithmMode,
+  AudioAnalysisResult,
   CanvasTheme,
   DemoStyle,
   HistorySnapshot,
@@ -71,6 +72,7 @@ interface SavedPrefs {
   showOriginalNotes: boolean;
   tool: ToolMode;
   showTrackList: boolean;
+  beatVolume: number;
 }
 
 function loadPrefs(): Partial<SavedPrefs> {
@@ -99,8 +101,13 @@ export default function App() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const beatFileInputRef = useRef<HTMLInputElement | null>(null);
+  const beatBufferRef = useRef<AudioBuffer | null>(null);
+  const beatSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const beatGainRef = useRef<GainNode | null>(null);
   const loadTimerRef = useRef<number | null>(null);
   const loadGenRef = useRef<number>(0);
+  const pitchWorkerRef = useRef<Worker | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
   const [trackName, setTrackName] = useState('Pop Lead (Mẫu offline)');
@@ -134,6 +141,13 @@ export default function App() {
     initialPrefs.showOriginalNotes ?? true
   );
   const [isSolo, setIsSolo] = useState<boolean>(false);
+  const [beatName, setBeatName] = useState<string | null>(null);
+  const [beatVolume, setBeatVolume] = useState<number>(() =>
+    typeof initialPrefs.beatVolume === 'number' && Number.isFinite(initialPrefs.beatVolume)
+      ? clamp(initialPrefs.beatVolume, 0, 1)
+      : 0.7
+  );
+  const [beatMuted, setBeatMuted] = useState<boolean>(false);
   const [toolShortcuts, setToolShortcuts] = useState<ToolShortcutMap>(() => loadToolShortcuts());
   const holdAuditionTimerRef = useRef<number | null>(null);
   const holdAuditionHandleRef = useRef<SustainedToneHandle | null>(null);
@@ -150,6 +164,7 @@ export default function App() {
   const [isBypassed, setIsBypassed] = useState<boolean>(false);
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [analysisProgress, setAnalysisProgress] = useState<number>(0);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [showTrackList, setShowTrackList] = useState<boolean>(initialPrefs.showTrackList ?? true);
@@ -202,6 +217,7 @@ export default function App() {
         showOriginalNotes,
         tool,
         showTrackList,
+        beatVolume,
       };
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -209,6 +225,7 @@ export default function App() {
     }
   }, [
     appearance,
+    beatVolume,
     bpm,
     canvasTheme,
     keyRoot,
@@ -254,15 +271,34 @@ export default function App() {
       }
       playbackSourceRef.current = null;
     }
+    if (beatSourceRef.current) {
+      try {
+        beatSourceRef.current.stop();
+        beatSourceRef.current.disconnect();
+      } catch {
+        // Already stopped
+      }
+      beatSourceRef.current = null;
+    }
+    if (beatGainRef.current) {
+      try {
+        beatGainRef.current.disconnect();
+      } catch {
+        // Already disconnected
+      }
+      beatGainRef.current = null;
+    }
     setIsPlaying(false);
   }, []);
 
   const loadAudioBuffer = useCallback(
     (buffer: AudioBuffer, name: string, metaBpm?: number, metaKey?: number, metaScale?: ScaleType) => {
       stopPlayback();
+      const mono = extractMonoChannel(buffer);
       setIsAnalyzing(true);
+      setAnalysisProgress(0);
       sourceBufferRef.current = buffer;
-      sourceMonoRef.current = extractMonoChannel(buffer);
+      sourceMonoRef.current = mono;
       renderedBufferRef.current = null;
       renderedDirtyRef.current = true;
 
@@ -270,13 +306,13 @@ export default function App() {
         window.clearTimeout(loadTimerRef.current);
         loadTimerRef.current = null;
       }
+      if (pitchWorkerRef.current) {
+        pitchWorkerRef.current.terminate();
+        pitchWorkerRef.current = null;
+      }
       const loadGen = ++loadGenRef.current;
 
-      // Run YIN pitch analysis off the click paint frame so UI remains snappy
-      loadTimerRef.current = window.setTimeout(() => {
-        loadTimerRef.current = null;
-        if (loadGen !== loadGenRef.current) return;
-        const result = analyzeAudioBuffer(buffer);
+      const applyResult = (result: AudioAnalysisResult) => {
         if (loadGen !== loadGenRef.current) return;
         setTrackName(name);
         setDuration(result.duration);
@@ -305,12 +341,70 @@ export default function App() {
           setScaleType(detected.scaleType);
           const scaleShort = SCALE_DEFINITIONS[detected.scaleType].label.split(' (')[0];
           setIsAnalyzing(false);
+          setAnalysisProgress(100);
           showNotice(`Đã nhận diện ${result.notes.length} nốt · Tone ${NOTE_NAMES[detected.keyRoot]} ${scaleShort}`);
           return;
         }
         setIsAnalyzing(false);
+        setAnalysisProgress(100);
         showNotice(`Đã nhận diện ${result.notes.length} nốt offline`);
-      }, 20);
+      };
+
+      const runSyncFallback = () => {
+        loadTimerRef.current = window.setTimeout(() => {
+          loadTimerRef.current = null;
+          if (loadGen !== loadGenRef.current) return;
+          applyResult(analyzeMonoSamples(mono, buffer.sampleRate, buffer.duration));
+        }, 20);
+      };
+
+      if (typeof Worker !== 'undefined') {
+        try {
+          const worker = new Worker(new URL('./audio/pitchWorker.ts', import.meta.url), {
+            type: 'module',
+          });
+          pitchWorkerRef.current = worker;
+          const transferCopy = new Float32Array(mono);
+          worker.onmessage = (ev: MessageEvent<
+            | { type: 'progress'; jobId: number; pct: number }
+            | { type: 'done'; jobId: number; result: AudioAnalysisResult }
+            | { type: 'error'; jobId: number; message: string }
+          >) => {
+            if (ev.data.jobId !== loadGen || loadGen !== loadGenRef.current) return;
+            if (ev.data.type === 'progress') {
+              setAnalysisProgress(ev.data.pct);
+            } else if (ev.data.type === 'done') {
+              worker.terminate();
+              if (pitchWorkerRef.current === worker) pitchWorkerRef.current = null;
+              applyResult(ev.data.result);
+            } else {
+              worker.terminate();
+              if (pitchWorkerRef.current === worker) pitchWorkerRef.current = null;
+              runSyncFallback();
+            }
+          };
+          worker.onerror = () => {
+            if (loadGen !== loadGenRef.current) return;
+            worker.terminate();
+            if (pitchWorkerRef.current === worker) pitchWorkerRef.current = null;
+            runSyncFallback();
+          };
+          worker.postMessage(
+            {
+              jobId: loadGen,
+              samples: transferCopy.buffer,
+              sampleRate: buffer.sampleRate,
+              duration: buffer.duration,
+            },
+            [transferCopy.buffer]
+          );
+          return;
+        } catch {
+          // Fall back to main-thread analysis if worker creation fails
+        }
+      }
+
+      runSyncFallback();
     },
     [showNotice, stopPlayback]
   );
@@ -421,6 +515,25 @@ export default function App() {
       playbackOffsetSecRef.current = safeOffset;
       setIsPlaying(true);
 
+      const beatBuf = beatBufferRef.current;
+      if (beatBuf && safeOffset < beatBuf.duration - 0.02) {
+        const beatNode = ctx.createBufferSource();
+        const gainNode = ctx.createGain();
+        beatNode.buffer = beatBuf;
+        const canLoopBeat = isLooping && beatBuf.duration >= buf.duration;
+        beatNode.loop = canLoopBeat;
+        if (canLoopBeat) {
+          beatNode.loopStart = 0;
+          beatNode.loopEnd = buf.duration;
+        }
+        gainNode.gain.setValueAtTime(isSolo || beatMuted ? 0 : beatVolume, ctx.currentTime);
+        beatNode.connect(gainNode);
+        gainNode.connect(ctx.destination);
+        beatNode.start(0, safeOffset);
+        beatSourceRef.current = beatNode;
+        beatGainRef.current = gainNode;
+      }
+
       srcNode.onended = () => {
         if (playbackSourceRef.current === srcNode && !isLooping) {
           stopPlayback();
@@ -442,8 +555,17 @@ export default function App() {
       };
       rafRef.current = requestAnimationFrame(tick);
     },
-    [isLooping, stopPlayback]
+    [beatMuted, beatVolume, isLooping, isSolo, stopPlayback]
   );
+
+  // Smoothly update beat gain in real time when toggling Solo Vocal, Mute Beat, or dragging volume slider
+  useEffect(() => {
+    const gainNode = beatGainRef.current;
+    const ctx = audioCtxRef.current;
+    if (!gainNode || !ctx) return;
+    const target = isSolo || beatMuted ? 0 : beatVolume;
+    gainNode.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
+  }, [beatMuted, beatVolume, isSolo]);
 
   const startPlaybackFrom = useCallback(
     (offsetSec: number) => {
@@ -540,6 +662,10 @@ export default function App() {
     return () => {
       if (loadTimerRef.current !== null) {
         window.clearTimeout(loadTimerRef.current);
+      }
+      if (pitchWorkerRef.current) {
+        pitchWorkerRef.current.terminate();
+        pitchWorkerRef.current = null;
       }
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
@@ -1257,6 +1383,34 @@ export default function App() {
           e.target.value = '';
         }}
       />
+      <input
+        ref={beatFileInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          try {
+            const ctx = ensureAudioContext();
+            const decoded = await ctx.decodeAudioData(await f.arrayBuffer());
+            beatBufferRef.current = decoded;
+            setBeatName(f.name);
+            setBeatMuted(false);
+            if (isPlaying) {
+              let currentT = playbackOffsetSecRef.current + (ctx.currentTime - playbackStartCtxTimeRef.current);
+              if (isLooping && duration > 0) {
+                currentT = ((currentT % duration) + duration) % duration;
+              }
+              startPlaybackFrom(currentT);
+            }
+            showNotice(`Đã tải Beat: ${f.name}`);
+          } catch {
+            showNotice('Không đọc được file Beat. Hãy thử WAV/MP3/OGG.');
+          }
+        }}
+      />
 
       {/* Melodyne Studio Top Menu Strip */}
       <MelodyneMenuBar
@@ -1409,6 +1563,98 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              {/* Backing Beat Track Row (makes Solo Vocal S button work live!) */}
+              <div
+                className={`px-2 py-2 border-b space-y-1.5 transition-opacity ${
+                  isClassic ? 'bg-[#c5c7cc] border-[#a5a8b0]' : 'bg-[#1b1d23] border-[#2b2f39]'
+                } ${beatName && (isSolo || beatMuted) ? 'opacity-55' : ''}`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  {beatName ? (
+                    <button
+                      onClick={() => beatFileInputRef.current?.click()}
+                      title={`Đổi Beat: ${beatName}`}
+                      className="text-[10.5px] font-medium truncate text-left hover:underline"
+                    >
+                      ♪ {beatName.replace(/\.[^.]+$/, '')}
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => beatFileInputRef.current?.click()}
+                      className={`text-[10.5px] font-medium truncate text-left transition-colors ${
+                        isClassic ? 'text-[#393f4a] hover:text-[#c9591d]' : 'text-[#9aa1b0] hover:text-[#f39a54]'
+                      }`}
+                    >
+                      + Thêm Beat nền...
+                    </button>
+                  )}
+                  {beatName && (
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        onClick={() => setBeatMuted((m) => !m)}
+                        title={beatMuted ? 'Bật tiếng Beat' : 'Tắt tiếng Beat (Mute)'}
+                        className={`w-[18px] h-[18px] flex items-center justify-center rounded-[2px] text-[9.5px] font-bold transition-colors ${
+                          beatMuted
+                            ? 'bg-[#c94127] text-white'
+                            : isClassic
+                              ? 'bg-[#dcdee2] text-[#2c313a] hover:bg-white'
+                              : 'bg-[#262a33] text-[#cfd4de] hover:bg-[#323744]'
+                        }`}
+                      >
+                        M
+                      </button>
+                      <button
+                        onClick={() => {
+                          beatBufferRef.current = null;
+                          setBeatName(null);
+                          setBeatMuted(false);
+                          if (beatSourceRef.current) {
+                            try {
+                              beatSourceRef.current.stop();
+                              beatSourceRef.current.disconnect();
+                            } catch {
+                              // Already stopped
+                            }
+                            beatSourceRef.current = null;
+                          }
+                          beatGainRef.current = null;
+                          showNotice('Đã gỡ Beat nền');
+                        }}
+                        title="Gỡ Beat nền"
+                        className={`w-[18px] h-[18px] flex items-center justify-center rounded-[2px] text-[11px] leading-none transition-colors ${
+                          isClassic
+                            ? 'text-[#555b66] hover:bg-[#dcdee2] hover:text-[#b91c1c]'
+                            : 'text-[#8b92a1] hover:bg-[#2a2e38] hover:text-[#f87171]'
+                        }`}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {beatName && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      aria-label="Âm lượng Beat nền"
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round(beatVolume * 100)}
+                      onChange={(e) => setBeatVolume(Number(e.target.value) / 100)}
+                      className="studio-slider flex-1 min-w-0"
+                    />
+                    <span className="w-[28px] text-right font-mono text-[9.5px] tabular-nums opacity-75">
+                      {Math.round(beatVolume * 100)}%
+                    </span>
+                  </div>
+                )}
+                {beatName && isSolo && (
+                  <p className="text-[9.5px] text-[#c9591d] font-medium leading-tight">
+                    Đang Solo Vocal (tắt Beat)
+                  </p>
+                )}
+              </div>
             </div>
 
             {/* Subtle bottom demo/audio quick switchers inside the rail */}
@@ -1525,8 +1771,11 @@ export default function App() {
 
       {/* Subtle transient processing indicator */}
       {isAnalyzing && (
-        <div className="fixed bottom-4 left-20 z-30 rounded border border-[#323743] bg-[#1c1f26] px-3 py-1.5 text-xs text-[#e6e8ec] shadow-lg">
-          Đang phân tích cao độ bằng YIN offline...
+        <div className="fixed bottom-4 left-20 z-30 rounded border border-[#323743] bg-[#1c1f26] px-3 py-1.5 text-xs text-[#e6e8ec] shadow-lg flex items-center gap-2">
+          <span>Đang phân tích cao độ bằng YIN offline...</span>
+          {analysisProgress > 0 && analysisProgress < 100 && (
+            <span className="font-mono tabular-nums text-[#f39a54]">{analysisProgress}%</span>
+          )}
         </div>
       )}
 

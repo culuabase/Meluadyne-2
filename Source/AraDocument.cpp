@@ -356,44 +356,55 @@ bool ToneBlobARAAudioSource::readStateFromStream(juce::ARAInputStream& stream) {
 
     const int count = in.readInt();
     if (count < 0 || count > 20000) return false;
+    auto finiteOr = [](float v, float fallback) noexcept -> float {
+        return std::isfinite(v) ? v : fallback;
+    };
     std::vector<toneblob::NoteBlob> loaded;
     loaded.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
+        if (in.isExhausted()) break;
         toneblob::NoteBlob b;
-        b.startSample = in.readInt64();
-        b.endSample = in.readInt64();
-        b.origStartSample = in.readInt64();
-        b.origEndSample = in.readInt64();
-        b.origMidi = in.readFloat();
-        b.targetMidi = in.readFloat();
-        b.driftPct = in.readFloat();
-        b.modulationPct = in.readFloat();
-        b.formantShift = in.readFloat();
-        b.gainDb = in.readFloat();
-        b.transitionSmoothPct = in.readFloat();
-        b.attackPct = in.readFloat();
-        b.transitionMs = in.readFloat();
+        b.startSample = std::max<int64_t>(0, in.readInt64());
+        b.endSample = std::max<int64_t>(b.startSample + 1, in.readInt64());
+        b.origStartSample = std::max<int64_t>(0, in.readInt64());
+        b.origEndSample = std::max<int64_t>(b.origStartSample + 1, in.readInt64());
+        b.origMidi = std::clamp(finiteOr(in.readFloat(), 60.0f), 12.0f, 120.0f);
+        b.targetMidi = std::clamp(finiteOr(in.readFloat(), b.origMidi), 12.0f, 120.0f);
+        b.driftPct = std::clamp(finiteOr(in.readFloat(), 100.0f), 0.0f, 200.0f);
+        b.modulationPct = std::clamp(finiteOr(in.readFloat(), 100.0f), 0.0f, 250.0f);
+        b.formantShift = std::clamp(finiteOr(in.readFloat(), 0.0f), -12.0f, 12.0f);
+        b.gainDb = std::clamp(finiteOr(in.readFloat(), 0.0f), -18.0f, 12.0f);
+        b.transitionSmoothPct = std::clamp(finiteOr(in.readFloat(), 20.0f), 0.0f, 100.0f);
+        b.attackPct = std::clamp(finiteOr(in.readFloat(), 100.0f), 10.0f, 200.0f);
+        b.transitionMs = std::clamp(finiteOr(in.readFloat(), 18.0f), 4.0f, 120.0f);
         b.isSibilant = in.readBool();
         b.vibEnabled = in.readBool();
-        b.vibDepthCents = in.readFloat();
-        b.vibOnsetPct = in.readFloat();
-        b.vibRateHz = in.readFloat();
-        b.vibNaturalPct = in.readFloat();
-        b.vibFadeInPct = in.readFloat();
-        b.vibTailDropCents = in.readFloat();
+        b.vibDepthCents = std::clamp(finiteOr(in.readFloat(), 0.0f), 0.0f, 160.0f);
+        b.vibOnsetPct = std::clamp(finiteOr(in.readFloat(), 40.0f), 0.0f, 95.0f);
+        b.vibRateHz = std::clamp(finiteOr(in.readFloat(), 5.5f), 2.0f, 12.0f);
+        b.vibNaturalPct = std::clamp(finiteOr(in.readFloat(), 70.0f), 0.0f, 100.0f);
+        b.vibFadeInPct = std::clamp(finiteOr(in.readFloat(), 42.0f), 5.0f, 100.0f);
+        b.vibTailDropCents = std::clamp(finiteOr(in.readFloat(), 0.0f), -60.0f, 60.0f);
 
         const int cc = std::clamp(in.readInt(), 0, 2000);
         b.customCurve.resize(static_cast<size_t>(cc));
         for (int k = 0; k < cc; ++k) {
-            b.customCurve[static_cast<size_t>(k)].t = in.readFloat();
-            b.customCurve[static_cast<size_t>(k)].offset = in.readFloat();
+            if (in.isExhausted()) { b.customCurve.resize(static_cast<size_t>(k)); break; }
+            b.customCurve[static_cast<size_t>(k)].t = std::clamp(finiteOr(in.readFloat(), 0.0f), 0.0f, 1.0f);
+            b.customCurve[static_cast<size_t>(k)].offset = std::clamp(finiteOr(in.readFloat(), 0.0f), -6.0f, 6.0f);
         }
         const int cn = std::clamp(in.readInt(), 0, 512);
         b.contour.resize(static_cast<size_t>(cn));
-        for (int k = 0; k < cn; ++k) b.contour[static_cast<size_t>(k)] = in.readFloat();
+        for (int k = 0; k < cn; ++k) {
+            if (in.isExhausted()) { b.contour.resize(static_cast<size_t>(k)); break; }
+            b.contour[static_cast<size_t>(k)] = std::clamp(finiteOr(in.readFloat(), 0.0f), -6.0f, 6.0f);
+        }
         const int en = std::clamp(in.readInt(), 0, 512);
         b.envPeaks.resize(static_cast<size_t>(en));
-        for (int k = 0; k < en; ++k) b.envPeaks[static_cast<size_t>(k)] = in.readFloat();
+        for (int k = 0; k < en; ++k) {
+            if (in.isExhausted()) { b.envPeaks.resize(static_cast<size_t>(k)); break; }
+            b.envPeaks[static_cast<size_t>(k)] = std::clamp(finiteOr(in.readFloat(), 0.5f), 0.0f, 1.0f);
+        }
         if (!b.isSibilant) {
             loaded.push_back(std::move(b));
         }
@@ -442,6 +453,8 @@ void ToneBlobARAPlaybackRenderer::releaseResources() {
     cachedNotes.reset();
     cachedAudio.reset();
     cachedSourcePtr = nullptr;
+    cachedNotesOwner = nullptr;
+    cachedAudioOwner = nullptr;
     wasRenderingRegions = false;
     expectedNextBlockStart = -1;
     lastOutSample[0] = lastOutSample[1] = 0.0f;
@@ -527,9 +540,17 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
                 }
                 if (auto freshNotes = tbSrc->tryGetNotesSnapshot()) {
                     cachedNotes = std::move(freshNotes);
+                    cachedNotesOwner = tbSrc;
+                } else if (cachedNotesOwner != tbSrc) {
+                    cachedNotes.reset();
+                    cachedNotesOwner = nullptr;
                 }
                 if (auto freshAudio = tbSrc->tryGetAudioSnapshot()) {
                     cachedAudio = std::move(freshAudio);
+                    cachedAudioOwner = tbSrc;
+                } else if (cachedAudioOwner != tbSrc) {
+                    cachedAudio.reset();
+                    cachedAudioOwner = nullptr;
                 }
             }
 
@@ -565,7 +586,7 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
 
             // Fast lock-free path: read directly from RAM-cached AudioBuffer (with cubic resampling when srcSr != hostSr!)
             const bool needResample = std::abs(srRatio - 1.0) > 1.0e-4;
-            if (cachedAudio != nullptr && tbSrc != nullptr && srcSamplePos >= 0
+            if (cachedAudio != nullptr && cachedAudioOwner == tbSrc && tbSrc != nullptr && srcSamplePos >= 0
                 && srcSamplePos < cachedAudio->getNumSamples()) {
                 const int cachedCh = cachedAudio->getNumChannels();
                 const int64_t cacheLen = cachedAudio->getNumSamples();
@@ -638,7 +659,7 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
                 float noteShift = 0.0f;
                 float noteFormant = 0.0f;
                 float noteGain = 0.0f;
-                if (tbSrc != nullptr && cachedNotes != nullptr && !localParams.bypassed) {
+                if (tbSrc != nullptr && cachedNotes != nullptr && cachedNotesOwner == tbSrc && !localParams.bypassed) {
                     const int64_t subMid = srcSamplePos + static_cast<int64_t>(std::llround((off + subLen * 0.5) * srRatio));
                     toneblob::OfflinePitchEngine::evaluateClipCorrectionAt(*cachedNotes, subMid, srcSr,
                                                                            noteShift, noteFormant, noteGain);
@@ -671,8 +692,20 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
     // 2. Real-time in-editor Note Audition & Phrase Preview playback (works even when Cubase transport is stopped!)
     if (activeSource == nullptr) activeSource = cachedSourcePtr;
     if (activeSource != nullptr) {
-        if (auto freshNotes = activeSource->tryGetNotesSnapshot()) cachedNotes = std::move(freshNotes);
-        if (auto freshAudio = activeSource->tryGetAudioSnapshot()) cachedAudio = std::move(freshAudio);
+        if (auto freshNotes = activeSource->tryGetNotesSnapshot()) {
+            cachedNotes = std::move(freshNotes);
+            cachedNotesOwner = activeSource;
+        } else if (cachedNotesOwner != activeSource) {
+            cachedNotes.reset();
+            cachedNotesOwner = nullptr;
+        }
+        if (auto freshAudio = activeSource->tryGetAudioSnapshot()) {
+            cachedAudio = std::move(freshAudio);
+            cachedAudioOwner = activeSource;
+        } else if (cachedAudioOwner != activeSource) {
+            cachedAudio.reset();
+            cachedAudioOwner = nullptr;
+        }
 
         const uint32_t seq = activeSource->auditionSeq.load(std::memory_order_acquire);
         if (seq != seenAuditionSeq) {
@@ -802,7 +835,7 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
                             float useShift = 0.0f;
                             float useFormant = 0.0f;
                             float useGain = 0.0f;
-                            if (cachedNotes != nullptr && !localParams.bypassed) {
+                            if (cachedNotes != nullptr && cachedNotesOwner == activeSource && !localParams.bypassed) {
                                 const int64_t subMid = auditionCursor + static_cast<int64_t>(std::llround((off + subLen * 0.5) * audRatio));
                                 toneblob::OfflinePitchEngine::evaluateClipCorrectionAt(*cachedNotes, subMid, audSrcSr,
                                                                                        useShift, useFormant, useGain);

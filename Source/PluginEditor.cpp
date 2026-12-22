@@ -809,7 +809,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addSeparator();
         m.addSectionHeader("Playback & Editing");
         m.addItem(36, "Note Audition Sound", true, noteAuditionEnabled);
-        m.addItem(50, "Solo Vocal Mode (S)", true, soloMode);
+        m.addItem(50, "Solo Vocal Mode", true, soloMode);
         m.addItem(51, "Snap to Scale Grid (#)", true, snapToScale);
         m.addSeparator();
         m.addSectionHeader("Audio Analysis");
@@ -877,7 +877,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addItem(40, "MeLuadyne v1.2.6 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Space (Solo OFF): Play/Stop with Cubase music", false);
-        m.addItem(48, "Space (Solo ON - S): Solo vocal inside VST3", false);
+        m.addItem(48, "Space (Solo ON): Solo vocal inside VST3", false);
         m.addItem(43, "Double-click empty space: Play from point / Stop", false);
         m.addItem(49, "Split tool: Double-click note to cut, seam to merge", false);
         m.addItem(42, "Double-click note: Snap to Scale / Chromatic", false);
@@ -6117,6 +6117,7 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
             hoveredVoviousHandle = VoviousHandle::None;
         }
         if (activeTool != ToolMode::Draw && draftCurveNoteIndex >= 0) commitDraftCurve();
+        saveSettings();
         setMouseCursor(getActiveToolCursor());
         repaint();
         return;
@@ -6133,6 +6134,7 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
     if (dragKind == DragKind::PitchSlider) {
         activePitchSlider = -1;
         dragKind = DragKind::None;
+        saveSettings();
         repaint();
         return;
     }
@@ -6140,6 +6142,7 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
     if (dragKind == DragKind::LevelSlider) {
         activeLevelSlider = -1;
         dragKind = DragKind::None;
+        saveSettings();
         repaint();
         return;
     }
@@ -6147,6 +6150,7 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
     if (dragKind == DragKind::VibSlider) {
         activeVibSlider = -1;
         dragKind = DragKind::None;
+        saveSettings();
         repaint();
         return;
     }
@@ -6722,6 +6726,7 @@ bool ToneBlobAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
         hoveredVoviousHandle = VoviousHandle::None;
     }
     if (activeTool != ToolMode::Draw && draftCurveNoteIndex >= 0) commitDraftCurve();
+    saveSettings();
     setMouseCursor(getActiveToolCursor());
     repaint();
     return true;
